@@ -1,0 +1,104 @@
+# Blood 重写状态
+
+- 工作树：`/workspace/xsql-blood`
+- 分支：`blood-rewrite`，基于 `a2616d2e411509ba5fb2be28bd4ecd44ae841e60`
+- 上一版本地提交：`85fd2c39354e06e0aec32ae25b0a08c0f873aed7`
+- 2026-12-26：CLI 改为原生 `cli.Command`，本次提交包含本文件。未开 PR，未改 main。`/workspace/xsql-test` 仍在 `combined-pr85v2`。
+- 实现目录：`blood/`
+
+## 2026-12-26 CLI 改为 cli.Command
+
+用户 2026-12-26 00:33（Asia/Shanghai）决定：「文案不完全一致可以接受，只要语义和 exitcode 能对齐就行，尽量用原生的」。
+
+- 新增 `blood/xsql/cli.blood`：用 `@derive(cli.Command)` 声明命令树（全局 flag、子命令、各命令 flag、位置参数）。解析、子命令分发、flag 取值、帮助文本和用法错误都由 `std.cli` 完成，再映射到原来的 `Cli` 结构，命令处理逻辑不变。
+- `blood/xsql/main.blood`：删除手写的 `flag_value`、`split_flag` 和手写 `parse_cli`。帮助改为输出原生帮助。原来手写的 cobra 风格 `help_text()` 只作为兜底保留。
+- 为对齐 Go/pflag 的语义，保留两处很小的适配，都不是手写解析器：
+  - `-f=json`、`-p=dev` 这种「短 flag 后紧跟 =」的写法，pflag 把 = 当分隔符，Blood 原生按 clap 规则把 = 当作值的一部分。解析前只把这一种写法改写成 `--format=` / `--profile=`，`--` 之后不改。
+  - 布尔 flag 声明为带 `default_missing: "true"` 的可选值选项，这样原生解析接受 `--flag=false`；取值按 pflag 的 `strconv.ParseBool` 写法（true/false、TRUE/FALSE、True/False、t/f/T/F、1/0）判断，非法值是用法错误，退出码 10。
+- 语义对齐：`profile`、`schema`、`config`、`mcp` 不带子命令或子命令未知时，与 cobra 一样打印该命令帮助并退出 0（用 root 变体接收多余位置参数后输出原生帮助）。`help` 与 `completion` 作为原生命令加入。`stats` 的 `-p/--profile` 仍是统计过滤条件，不当作配置 profile。query、profile show、config set 的参数个数不对时退出 10。
+- 用法错误仍走 xsql 的错误信封（`XSQL_INTERNAL`，退出码 10），message 使用原生 cli 的说法。错误格式优先用原生 prescan 找到的 `-f/--format`。
+
+### 2026-12-26 对比结果
+
+- `blood test`：16 通过，0 失败（新增 9 个 CLI 测试）。`blood check`、`blood build` 通过。
+- `bash /tmp/xsqlcmp/compare.sh`：41 项 MATCH。3 项 DIFF：`q_types` 只因 `now()` 时间不同，退出码都是 0；`unknown_cmd` 与 `unknown_flag` 只是文案不同，退出码都是 10。
+- 另用约 120 组 CLI 输入对比 Go 基线（帮助、未知命令、未知 flag、缺 flag 值、缺参数、多余参数、非法数值、布尔 `=value`、短 flag `=` 写法、stats -p、completion、延后命令的 flag 等）。退出码不一致的只有两处：
+  - `stats log --limit -5`：Go 基线 panic，退出码 2；Blood 正常输出，退出码 0。这是 Go 侧缺陷，Blood 不模拟 panic。
+  - `--help -f yaml`：cobra 把 `-f` 当作 help 的参数，报未知命令 `yaml`，退出码 10；Blood 原生 `--help` 直接打印帮助，退出码 0。
+- 文案差异示例（退出码两边相同）：
+  - `nope -f json`：Go `unknown command "nope" for "xsql"`；Blood `unrecognized subcommand 'nope'`；退出码 10。
+  - `query -f json --nope x`：Go `unknown flag: --nope`；Blood `unexpected argument '--nope' found`；退出码 10。
+  - `query --max-rows`：Go `flag needs an argument: --max-rows`；Blood `a value is required for '--max-rows <N>' but none was supplied`；退出码 10。
+  - `query --max-rows abc x`：Go `invalid argument "abc" for "--max-rows" flag: ...`；Blood `invalid value 'abc' for '--max-rows <N>': expected a whole number`；退出码 10。
+  - 帮助文本：Blood 使用原生 cli 的帮助排版。
+
+## 已实现
+
+- CLI：`query`、`schema dump`、`profile list/show`、`config init/set`、`stats`、`spec`、`version`
+- MCP：stdio 与 Streamable HTTP（Bearer 鉴权、initialize、tools/list、六个工具）
+- 输出：json、yaml、table、csv、auto。成功/失败信封含 `ok`、`schema_version`
+- 安全：默认只读（静态检查 + 只读事务）、写操作双重授权、密码脱敏
+- 行数限制、错误码与退出码、错误提示、`--attr` 统计记录（含 SQL 与 attrs）
+- PostgreSQL 直连：IPv4、IPv6、Unix socket、SCRAM。查询超时通过启动参数 `statement_timeout`
+- 数据库边界：`service Database`，线上 `Database.Live`，测试 `Database.Fake`
+
+## 测试
+
+```
+cd /workspace/xsql-blood/blood && blood test
+ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0
+```
+
+测试使用 `Database.Fake`、`std.sys.MemFs`、`std.sys.Env.Test`、`std.sys.Clock.Test`。没有声称 mock 是自动的。
+
+`blood check` 与 `blood build` 通过。
+
+## 与 Go 基线对比
+
+本地 PostgreSQL 17.12，`127.0.0.1:55432` / `::1:55432`，Unix socket `/workspace/xsql-blood-build`。Go 二进制由 a2616d2 构建。
+
+`bash /tmp/xsqlcmp/compare.sh`：
+
+- 一致：version json/yaml/table；spec json/yaml/table；profile list json/table/yaml；profile show json/yaml；缺失 profile 退出码 2；query json/yaml/csv/table；截断 json/csv/table；只读 INSERT 四种格式退出码 4；未知表/列退出码 5；多语句、非法语句退出码 4；写授权缺失退出码 4、双重授权成功退出码 0；schema dump json/table/yaml；stats json/table/log；非法格式退出码 2；缺参数、未知命令、未知 flag 退出码 10；max-rows -1、无 profile 退出码 2；csv 引号；yaml 字符串引号。
+- `q_types` 脚本差异只来自 `now()::timestamp` 两次执行的时间不同。去掉 now() 后类型输出一致：int、float、bool、null、bytea、date、固定 timestamp、非法 UTF-8 bytea。
+- IPv6 与 Unix socket：`select 1` 的 JSON 与退出码 0 一致。
+- 查询超时：两边退出码 5、`XSQL_DB_EXEC_FAILED`。提示文案不同，见下。
+- config init/set：成功输出除路径外一致，生成文件一致；重复 init 退出码 2 且错误结构一致。
+- stats 记录：cmd、profile、ok、sql、attrs 一致；时间戳格式同为本地 `+08:00`，具体时刻和 duration 因运行不同。
+- MCP stdio：profile_list、query、只读拒绝、schema_list_tables、schema_describe_table、profile_show、schema_dump 的工具文本完全一致。
+- MCP HTTP：initialize 200 并返回 `Mcp-Session-Id`，initialized 202，profile_list/query 工具文本一致；错误 token 401 `unauthorized`，缺 Authorization 401 `authorization header is required`。
+
+## 剩余缺口
+
+### 用户说先不做
+
+- MySQL 连接适配器
+- SSH 客户端与 `xsql proxy`
+- 系统钥匙串，以及读取 `keyring:` 密钥
+- Web 连接
+- 依赖 `ssh_proxy` 的 profile
+
+这些命令或 profile 会明确报错，不会调用 Go 二进制。配置仍可保存这些字段。允许明文时明文密码可用。
+
+### 有差异
+
+- MCP initialize 能力：Go 声明 `logging` 和 `tools.listChanged`；Blood 的 mcp 包只声明 `tools`。
+- MCP `tools/list` 顺序：Blood 按名称排序，`schema_describe_table`、`schema_dump`、`schema_list_tables` 的顺序与 Go 不同。schema 字段顺序也不同，语义相同。
+- MCP JSON-RPC 字段顺序：Blood 把 `id` 放在末尾，Go 放在前面。
+- 查询超时提示：Go 的 category 提示是网络超时；Blood 因 SQLSTATE 57014 提示查询取消或锁超时。
+- auto 格式未检测 TTY，当前按非 TTY 落到 json。
+- CLI 已改为原生 `cli.Command`（2026-12-26）。仍有的边缘差异：`--help -f yaml` 退出码与 cobra 不同；`-f=json` 依赖一处短 flag 改写。错误格式方面，`version --bogus -f yaml` 中 Go 在遇到未知 flag 时停止解析，输出 JSON；Blood 的 prescan 会看到后面的 `-f yaml`，输出 YAML。退出码相同。
+- Unix socket 连接关闭 TLS（`sslmode=disable`），因为 pkg/pg 会把 socket 路径当成 TLS server name。Unix socket 上的 TLS 未实现。
+- 工作目录取环境变量 `PWD`，因为包不能使用需要 FFI 的 `std.sys.cwd()`。
+
+### 做不到或未做
+
+- MD5 认证：pkg/pg 拒绝 MD5。
+- TLS 1.3 only、无客户端证书、`sslmode=verify-ca`：受 pkg/tls / pkg/pg 限制。
+- 查询取消协议未实现；超时靠 `statement_timeout`。
+- Streamable HTTP 的 GET SSE 未实现，GET 返回 405。POST JSON 响应已与 Go 的 JSONResponse 路径对比。
+- DSN 字段未作为连接串解析。
+
+## 阻塞
+
+无。私有 PostgreSQL 仍在 55432 运行。早先探测写出的 `/home/box/.config/xsql/xsql.yaml` 仍在，删除未获批准，未删除。

@@ -63,3 +63,129 @@ test "plaintext password is masked in profile show" {
         assert !out.stdout.contains("xsqlpw")
     }
 }
+
+test "cli.Command reports unknown flag as usage error exit 10" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(QueryData { columns: [], rows: [], truncated: false, row_count: 0, max_rows: 0 }, SchemaDump { database: "", tables: [] }, .None) } {
+        let out = run_cli(["query", "-f", "json", "--nope", "x"], false)
+        assert out.exit_code == 10
+        assert out.stdout.contains("XSQL_INTERNAL")
+        assert out.stdout.contains("--nope")
+    }
+}
+
+test "cli.Command reports unknown command as usage error exit 10" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(QueryData { columns: [], rows: [], truncated: false, row_count: 0, max_rows: 0 }, SchemaDump { database: "", tables: [] }, .None) } {
+        let out = run_cli(["nope", "-f", "json"], false)
+        assert out.exit_code == 10
+        assert out.stdout.contains("XSQL_INTERNAL")
+        assert out.stdout.contains("nope")
+    }
+}
+
+test "cli.Command reports missing flag value as usage error exit 10" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(QueryData { columns: [], rows: [], truncated: false, row_count: 0, max_rows: 0 }, SchemaDump { database: "", tables: [] }, .None) } {
+        let out = run_cli(["query", "--max-rows"], false)
+        assert out.exit_code == 10
+        assert out.stdout.contains("--max-rows")
+        let short = run_cli(["-p"], false)
+        assert short.exit_code == 10
+    }
+}
+
+test "cli.Command reports missing positional arguments as usage error exit 10" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(QueryData { columns: [], rows: [], truncated: false, row_count: 0, max_rows: 0 }, SchemaDump { database: "", tables: [] }, .None) } {
+        let q = run_cli(["query", "-f", "json"], false)
+        assert q.exit_code == 10
+        let show = run_cli(["profile", "show"], false)
+        assert show.exit_code == 10
+        let set = run_cli(["config", "set", "a"], false)
+        assert set.exit_code == 10
+        let extra = run_cli(["query", "a", "b"], false)
+        assert extra.exit_code == 10
+    }
+}
+
+test "cli.Command parses flags placed before or after the command" {
+    let before = parse_cli(["--config", "/tmp/x.yaml", "-p", "dev", "-f", "json", "query", "select 1"])
+    assert before.error is .None
+    assert before.command == "query"
+    assert before.config == "/tmp/x.yaml"
+    assert before.profile == "dev"
+    assert before.profile_set
+    assert before.format == "json"
+    assert before.args.len() == 1
+    assert before.args[0] == "select 1"
+    let after = parse_cli(["query", "select 1", "--config=/tmp/x.yaml", "-pdev", "-f=json", "--max-rows", "3"])
+    assert after.error is .None
+    assert after.command == "query"
+    assert after.config == "/tmp/x.yaml"
+    assert after.profile == "dev"
+    assert after.format == "json"
+    assert after.max_rows == 3
+    assert after.max_rows_set
+    let dashed = parse_cli(["query", "--", "-select 1"])
+    assert dashed.error is .None
+    assert dashed.args.len() == 1
+    assert dashed.args[0] == "-select 1"
+}
+
+test "cli.Command keeps stats -p as a stats filter" {
+    let parsed = parse_cli(["stats", "log", "-p", "dev", "--limit", "2", "--json"])
+    assert parsed.error is .None
+    assert parsed.command == "stats"
+    assert parsed.sub == "log"
+    assert parsed.stats_profile == "dev"
+    assert !parsed.profile_set
+    assert parsed.stats_limit == 2
+    assert parsed.stats_json
+}
+
+test "cli.Command boolean flags accept pflag =false and =true" {
+    let off = parse_cli(["query", "--unsafe-allow-write=false", "select 1"])
+    assert off.error is .None
+    assert !off.unsafe_allow_write
+    let on = parse_cli(["query", "--unsafe-allow-write=true", "select 1"])
+    assert on.error is .None
+    assert on.unsafe_allow_write
+    let bare = parse_cli(["query", "--unsafe-allow-write", "select 1"])
+    assert bare.unsafe_allow_write
+    let bad = parse_cli(["query", "--unsafe-allow-write=maybe", "select 1"])
+    assert bad.error is .Some(_)
+}
+
+test "help and parent commands without a subcommand print native help and exit 0" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(QueryData { columns: [], rows: [], truncated: false, row_count: 0, max_rows: 0 }, SchemaDump { database: "", tables: [] }, .None) } {
+        let root = run_cli([], false)
+        assert root.exit_code == 0
+        assert root.stdout.contains("Usage:")
+        let query_help = run_cli(["query", "--help"], false)
+        assert query_help.exit_code == 0
+        assert query_help.stdout.contains("--max-rows")
+        let profile = run_cli(["profile"], false)
+        assert profile.exit_code == 0
+        assert profile.stdout.contains("show")
+        let unknown_sub = run_cli(["profile", "nope"], false)
+        assert unknown_sub.exit_code == 0
+    }
+}
+
+test "main commands still parse" {
+    let schema = parse_cli(["schema", "dump", "--table", "users", "--include-system"])
+    assert schema.error is .None
+    assert schema.command == "schema"
+    assert schema.sub == "dump"
+    assert schema.table_pattern == "users"
+    assert schema.include_system
+    let show = parse_cli(["profile", "show", "dev"])
+    assert show.sub == "show"
+    assert show.args.len() == 2
+    assert show.args[1] == "dev"
+    let mcp = parse_cli(["mcp", "server", "--transport", "stdio"])
+    assert mcp.command == "mcp"
+    assert mcp.sub == "server"
+    assert mcp.mcp_transport == "stdio"
+    let version = parse_cli(["version"])
+    assert version.command == "version"
+    let spec = parse_cli(["spec", "-f", "json"])
+    assert spec.command == "spec"
+}

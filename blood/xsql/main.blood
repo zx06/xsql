@@ -33,164 +33,8 @@ pub struct Cli {
     pub http_auth_token: str = "",
     pub http_auth_token_set: bool = false,
     pub help: bool = false,
+    pub help_text: str = "",
     pub error: Option<XError>,
-}
-
-priv fn flag_value(args: [str], mut i: u64, inline: Option<str>) -> (Option<str>, u64) {
-    if inline is .Some(v) { return (.Some(v.clone()), i) }
-    if i + 1 < args.len() {
-        return (.Some(args[i + 1].clone()), i + 1)
-    }
-    (.None, i)
-}
-
-priv fn split_flag(arg: str) -> (str, Option<str>) {
-    if arg.starts_with("--") {
-        let parts = std.text.splitn(arg, "=", 2)
-        if parts.len() == 2 { return (parts[0].clone(), .Some(parts[1].clone())) }
-    }
-    (arg.clone(), .None)
-}
-
-pub fn parse_cli(argv: [str]) -> Cli {
-    let cli = Cli { error: .None }
-    let i = 0
-    let positional: Vec<str> = []
-    while i < argv.len() {
-        let raw = argv[i].clone()
-        let (name, inline) = split_flag(raw)
-        if name == "--help" || name == "-h" {
-            cli.help = true
-            i = i + 1
-            continue
-        }
-        if name == "--config" {
-            let (v, ni) = flag_value(argv, mut i, inline)
-            i = ni
-            cli.config_set = true
-            if v is .Some(s) { cli.config = s } else { cli.error = .Some(new_error(.Internal, "flag needs an argument: --config", [])) }
-            i = i + 1
-            continue
-        }
-        if name == "--profile" || name == "-p" {
-            let (v, ni) = flag_value(argv, mut i, inline)
-            i = ni
-            if cli.command == "stats" {
-                if v is .Some(s) { cli.stats_profile = s }
-            } else {
-                cli.profile_set = true
-                if v is .Some(s) { cli.profile = s }
-            }
-            i = i + 1
-            continue
-        }
-        if name == "--format" || name == "-f" {
-            let (v, ni) = flag_value(argv, mut i, inline)
-            i = ni
-            cli.format_set = true
-            if v is .Some(s) { cli.format = s }
-            i = i + 1
-            continue
-        }
-        if name == "--attr" {
-            let (v, ni) = flag_value(argv, mut i, inline)
-            i = ni
-            if v is .Some(s) { cli.attrs.push(s) }
-            i = i + 1
-            continue
-        }
-        if name == "--unsafe-allow-write" { cli.unsafe_allow_write = true; i = i + 1; continue }
-        if name == "--allow-plaintext" { cli.allow_plaintext = true; i = i + 1; continue }
-        if name == "--ssh-skip-known-hosts-check" { i = i + 1; continue }
-        if name == "--include-system" { cli.include_system = true; i = i + 1; continue }
-        if name == "--json" { cli.stats_json = true; i = i + 1; continue }
-        if name == "--max-rows" {
-            let (v, ni) = flag_value(argv, mut i, inline)
-            i = ni
-            cli.max_rows_set = true
-            if v is .Some(s) {
-                cli.max_rows = try { std.text.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
-            }
-            i = i + 1
-            continue
-        }
-        if name == "--query-timeout" {
-            let (v, ni) = flag_value(argv, mut i, inline)
-            i = ni
-            cli.query_timeout_set = true
-            if v is .Some(s) { cli.query_timeout = try { std.text.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 } }
-            i = i + 1
-            continue
-        }
-        if name == "--schema-timeout" {
-            let (v, ni) = flag_value(argv, mut i, inline)
-            i = ni
-            cli.schema_timeout_set = true
-            if v is .Some(s) { cli.schema_timeout = try { std.text.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 } }
-            i = i + 1
-            continue
-        }
-        if name == "--table" {
-            let (v, ni) = flag_value(argv, mut i, inline)
-            i = ni
-            if v is .Some(s) { cli.table_pattern = s }
-            i = i + 1
-            continue
-        }
-        if name == "--path" {
-            let (v, ni) = flag_value(argv, mut i, inline)
-            i = ni
-            if v is .Some(s) { cli.path = s }
-            i = i + 1
-            continue
-        }
-        if name == "--limit" {
-            let (v, ni) = flag_value(argv, mut i, inline)
-            i = ni
-            if v is .Some(s) { cli.stats_limit = try { std.text.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 100 } }
-            i = i + 1
-            continue
-        }
-        if name == "--transport" {
-            let (v, ni) = flag_value(argv, mut i, inline)
-            i = ni
-            cli.mcp_transport_set = true
-            if v is .Some(s) { cli.mcp_transport = s }
-            i = i + 1
-            continue
-        }
-        if name == "--http-addr" {
-            let (v, ni) = flag_value(argv, mut i, inline)
-            i = ni
-            cli.http_addr_set = true
-            if v is .Some(s) { cli.http_addr = s }
-            i = i + 1
-            continue
-        }
-        if name == "--http-auth-token" {
-            let (v, ni) = flag_value(argv, mut i, inline)
-            i = ni
-            cli.http_auth_token_set = true
-            if v is .Some(s) { cli.http_auth_token = s }
-            i = i + 1
-            continue
-        }
-        if name.starts_with("-") && name != "-" {
-            let msg = "unknown flag: "
-            msg.push(name)
-            cli.error = .Some(new_error(.Internal, msg, []))
-            i = i + 1
-            continue
-        }
-        positional.push(raw)
-        i = i + 1
-    }
-    if positional.len() > 0 { cli.command = positional[0].clone() }
-    if positional.len() > 1 { cli.sub = positional[1].clone() }
-    for k in 1..positional.len() {
-        if k >= 1 { cli.args.push(positional[k].clone()) }
-    }
-    cli
 }
 
 pub struct Outcome {
@@ -339,8 +183,9 @@ pub fn run_cli(argv: [str], stdout_tty: bool) -> Outcome needs { std.sys.Env, st
     let cli = parse_cli(argv)
     let fmt_for_error = error_format(cli.format, stdout_tty)
     if cli.error is .Some(xe) { return fail_out(fmt_for_error, xe) }
-    if cli.help || cli.command == "" || cli.command == "help" {
-        return Outcome { stdout: help_text(), stderr: "", exit_code: 0 }
+    if cli.help {
+        let text = if cli.help_text != "" { cli.help_text.clone() } else { help_text() }
+        return Outcome { stdout: text, stderr: "", exit_code: 0 }
     }
 
     let work = work_dir()

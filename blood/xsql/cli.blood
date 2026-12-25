@@ -1,0 +1,548 @@
+/// Command-line grammar for xsql, parsed by the native `cli.Command` derive.
+///
+/// Parsing, subcommand dispatch, flag handling and help text come from `std.cli`.
+/// This file only declares the grammar and maps the native result onto `Cli`,
+/// which the command handlers in main.blood consume.
+namespace xsql
+
+/// Global flags shared by every command (cobra persistent flags).
+@derive(cli.Command)
+struct GlobalOpts {
+    @cli.Command(last_wins: true, value_name: "PATH", help: "Config file path (YAML); default: ./xsql.yaml or HOME/.config/xsql/xsql.yaml")
+    config: Option<str>,
+    @cli.Command(short: "p", last_wins: true, value_name: "NAME", help: "Profile name (config: profiles.<name>)")
+    profile: Option<str>,
+    @cli.Command(short: "f", last_wins: true, prescan: true, value_name: "FORMAT", help: "Output format: json|yaml|table|csv|auto (default: auto)")
+    format: Option<str>,
+    @cli.Command(value_name: "KEY=VALUE", help: "Attribute key=value pair (repeatable)")
+    attr: Vec<str>,
+}
+
+@derive(cli.Command)
+enum ProfileCmd {
+    @cli.Command(root: true, help: "Manage profiles")
+    Index {
+        @cli.Command(positional: true)
+        rest: Vec<str>,
+    },
+    @cli.Command(help: "List all configured profiles")
+    List {
+        @cli.Command(positional: true)
+        rest: Vec<str>,
+    },
+    @cli.Command(help: "Show profile details")
+    Show {
+        @cli.Command(positional: true, value_name: "NAME")
+        names: Vec<str>,
+    },
+}
+
+@derive(cli.Command)
+enum SchemaCmd {
+    @cli.Command(root: true, help: "Database schema operations")
+    Index {
+        @cli.Command(positional: true)
+        rest: Vec<str>,
+    },
+    @cli.Command(help: "Dump database schema (tables, columns, indexes, foreign keys)")
+    Dump {
+        @cli.Command(last_wins: true, value_name: "PATTERN", help: "Table name filter (supports * and ? wildcards)")
+        table: Option<str>,
+        @cli.Command(help: "Include system tables", default_missing: "true")
+        include_system: Option<str>,
+        @cli.Command(help: "Allow plaintext secrets in config", default_missing: "true")
+        allow_plaintext: Option<str>,
+        @cli.Command(long: "ssh-skip-known-hosts-check", help: "Skip SSH known_hosts check (dangerous)", default_missing: "true")
+        ssh_skip_known_hosts_check: Option<str>,
+        @cli.Command(last_wins: true, value_name: "SECONDS", help: "Schema dump timeout in seconds (default: 60)")
+        schema_timeout: Option<i64>,
+        @cli.Command(positional: true)
+        rest: Vec<str>,
+    },
+}
+
+@derive(cli.Command)
+enum ConfigCmd {
+    @cli.Command(root: true, help: "Manage configuration")
+    Index {
+        @cli.Command(positional: true)
+        rest: Vec<str>,
+    },
+    @cli.Command(help: "Create a template configuration file")
+    Init {
+        @cli.Command(last_wins: true, value_name: "PATH", help: "Config file path (default: HOME/.config/xsql/xsql.yaml)")
+        path: Option<str>,
+        @cli.Command(positional: true)
+        rest: Vec<str>,
+    },
+    @cli.Command(help: "Set a configuration value (e.g., profile.dev.host localhost)")
+    Set {
+        @cli.Command(positional: true, value_name: "KEY VALUE")
+        args: Vec<str>,
+    },
+}
+
+@derive(cli.Command)
+enum McpCmd {
+    @cli.Command(root: true, help: "MCP (Model Context Protocol) server commands")
+    Index {
+        @cli.Command(positional: true)
+        rest: Vec<str>,
+    },
+    @cli.Command(help: "Start MCP server for AI assistant integration")
+    Server {
+        @cli.Command(last_wins: true, value_name: "TRANSPORT", help: "MCP transport: stdio|streamable_http")
+        transport: Option<str>,
+        @cli.Command(long: "http-addr", last_wins: true, value_name: "ADDR", help: "Streamable HTTP listen address")
+        http_addr: Option<str>,
+        @cli.Command(long: "http-auth-token", last_wins: true, value_name: "TOKEN", help: "Streamable HTTP auth token (required for streamable_http)")
+        http_auth_token: Option<str>,
+        @cli.Command(long: "unsafe-allow-write", help: "Allow writes when profile unsafe_allow_write is true", default_missing: "true")
+        unsafe_allow_write: Option<str>,
+        @cli.Command(positional: true)
+        rest: Vec<str>,
+    },
+}
+
+@derive(cli.Command)
+enum StatsCmd {
+    @cli.Command(root: true, help: "Show usage statistics")
+    Summary {
+        @cli.Command(help: "Output as JSON", default_missing: "true")
+        json: Option<str>,
+        @cli.Command(positional: true)
+        rest: Vec<str>,
+    },
+    @cli.Command(help: "Show detailed stats log")
+    Log {
+        @cli.Command(help: "Output as JSON", default_missing: "true")
+        json: Option<str>,
+        @cli.Command(last_wins: true, value_name: "N", help: "Maximum number of records to show")
+        limit: Option<i64>,
+        @cli.Command(positional: true)
+        rest: Vec<str>,
+    },
+    @cli.Command(help: "Reset usage statistics")
+    Reset {
+        @cli.Command(help: "Output as JSON", default_missing: "true")
+        json: Option<str>,
+        @cli.Command(positional: true)
+        rest: Vec<str>,
+    },
+}
+
+@derive(cli.Command)
+enum XsqlCmd {
+    @cli.Command(help: "Execute a SQL query (read-only by default)")
+    Query {
+        @cli.Command(long: "unsafe-allow-write", help: "Allow writes when the profile also sets unsafe_allow_write: true", default_missing: "true")
+        unsafe_allow_write: Option<str>,
+        @cli.Command(long: "allow-plaintext", help: "Allow plaintext secrets in config", default_missing: "true")
+        allow_plaintext: Option<str>,
+        @cli.Command(long: "ssh-skip-known-hosts-check", help: "Skip SSH known_hosts check (dangerous)", default_missing: "true")
+        ssh_skip_known_hosts_check: Option<str>,
+        @cli.Command(long: "query-timeout", last_wins: true, value_name: "SECONDS", help: "Query timeout in seconds (default: 30)")
+        query_timeout: Option<i64>,
+        @cli.Command(long: "max-rows", last_wins: true, value_name: "N", help: "Maximum rows to return (default: 1000; 0 = unlimited)")
+        max_rows: Option<i64>,
+        @cli.Command(positional: true, value_name: "SQL")
+        sql: Vec<str>,
+    },
+    @cli.Command(help: "Manage profiles")
+    Profile {
+        cmd: ProfileCmd,
+    },
+    @cli.Command(help: "Database schema operations")
+    Schema {
+        cmd: SchemaCmd,
+    },
+    @cli.Command(help: "Manage configuration")
+    Config {
+        cmd: ConfigCmd,
+    },
+    @cli.Command(help: "MCP (Model Context Protocol) server commands")
+    Mcp {
+        cmd: McpCmd,
+    },
+    @cli.Command(help: "Show usage statistics")
+    Stats {
+        cmd: StatsCmd,
+    },
+    @cli.Command(help: "Export tool spec for AI/agents")
+    Spec {
+        @cli.Command(positional: true)
+        rest: Vec<str>,
+    },
+    @cli.Command(help: "Print version information")
+    Version {
+        @cli.Command(positional: true)
+        rest: Vec<str>,
+    },
+    @cli.Command(help: "Help about any command")
+    Help {
+        @cli.Command(positional: true, value_name: "COMMAND")
+        topic: Vec<str>,
+    },
+    @cli.Command(help: "Generate the autocompletion script for the specified shell")
+    Completion {
+        @cli.Command(positional: true, value_name: "SHELL")
+        rest: Vec<str>,
+    },
+    @cli.Command(help: "Start a port forwarding proxy (replaces ssh -L)")
+    Proxy {
+        @cli.Command(long: "local-port", last_wins: true, value_name: "PORT", help: "Local port to listen on (0 for auto-assign)")
+        local_port: Option<i64>,
+        @cli.Command(long: "local-host", last_wins: true, value_name: "HOST", help: "Local host to bind to")
+        local_host: Option<str>,
+        @cli.Command(long: "allow-plaintext", help: "Allow plaintext secrets in config", default_missing: "true")
+        allow_plaintext: Option<str>,
+        @cli.Command(long: "ssh-skip-known-hosts-check", help: "Skip SSH known_hosts check (dangerous)", default_missing: "true")
+        ssh_skip_known_hosts_check: Option<str>,
+        @cli.Command(positional: true)
+        rest: Vec<str>,
+    },
+    @cli.Command(help: "Start the local web management server")
+    Serve {
+        @cli.Command(last_wins: true, value_name: "ADDR", help: "Web HTTP listen address")
+        addr: Option<str>,
+        @cli.Command(long: "auth-token", last_wins: true, value_name: "TOKEN", help: "Bearer auth token (required for non-loopback addresses)")
+        auth_token: Option<str>,
+        @cli.Command(long: "allow-plaintext", help: "Allow plaintext secrets in config", default_missing: "true")
+        allow_plaintext: Option<str>,
+        @cli.Command(long: "ssh-skip-known-hosts-check", help: "Skip SSH known_hosts check (dangerous)", default_missing: "true")
+        ssh_skip_known_hosts_check: Option<str>,
+        @cli.Command(positional: true)
+        rest: Vec<str>,
+    },
+    @cli.Command(help: "Start the local web management server")
+    Web {
+        @cli.Command(last_wins: true, value_name: "ADDR", help: "Web HTTP listen address")
+        addr: Option<str>,
+        @cli.Command(long: "auth-token", last_wins: true, value_name: "TOKEN", help: "Bearer auth token (required for non-loopback addresses)")
+        auth_token: Option<str>,
+        @cli.Command(long: "allow-plaintext", help: "Allow plaintext secrets in config", default_missing: "true")
+        allow_plaintext: Option<str>,
+        @cli.Command(long: "ssh-skip-known-hosts-check", help: "Skip SSH known_hosts check (dangerous)", default_missing: "true")
+        ssh_skip_known_hosts_check: Option<str>,
+        @cli.Command(positional: true)
+        rest: Vec<str>,
+    },
+}
+
+@derive(cli.Command)
+@cli.Command(name: "xsql", about: "xsql - AI-friendly database CLI")
+struct XsqlCli {
+    global: GlobalOpts,
+    cmd: XsqlCmd,
+}
+
+/// pflag accepts `-f=json` / `-p=dev` (an `=` right after a shorthand starts its value).
+/// The native parser follows clap, where that `=` is part of the value, so rewrite just
+/// that spelling to the long `--format=` / `--profile=` form before native parsing.
+/// Tokens after `--` are left alone.
+priv fn normalize_short_equals(argv: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let passthrough = false
+    for a in argv {
+        if passthrough || a == "--" {
+            if a == "--" { passthrough = true }
+            out.push(a.clone())
+            continue
+        }
+        if a.len() > 3 && std.text.byte(a, 0) == '-' && std.text.byte(a, 2) == '=' && std.text.byte(a, 1) != '-' {
+            let short = std.text.byte(a, 1)
+            if short == 'f' {
+                let v = "--format="
+                v.push(a[3..a.len()])
+                out.push(v)
+                continue
+            }
+            if short == 'p' {
+                let v = "--profile="
+                v.push(a[3..a.len()])
+                out.push(v)
+                continue
+            }
+        }
+        out.push(a.clone())
+    }
+    out
+}
+
+priv fn vec_of(argv: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in argv { out.push(a.clone()) }
+    out
+}
+
+/// Native help text for the command reached by `path` (for example ["profile", "show"]).
+priv fn native_help(path: [str]) -> str {
+    let args = vec_of(path)
+    args.push("--help")
+    try {
+        let _ = cli.parse<XsqlCli>(args)?
+        ""
+    } catch {
+        u => u.message.clone(),
+    }
+}
+
+/// Last `--format`/`-f` value seen by the native prescan, so usage errors that stop
+/// parsing early still render in the requested format.
+priv fn prescanned_format(args: Vec<str>) -> str {
+    let spec = cli.describe<XsqlCli>("xsql")
+    let hits = cli.prescan(spec, args.view_of())
+    let format = "auto"
+    for h in hits {
+        if h.text is .Some(t) { format = t.clone() }
+    }
+    format
+}
+
+priv fn first_line(s: str) -> str {
+    let parts = std.text.splitn(s, "\n", 2)
+    if parts.len() == 0 { return s.clone() }
+    let line = parts[0].clone()
+    if line.starts_with("error: ") { return line[7..line.len()].clone() }
+    line
+}
+
+priv fn usage_error(message: str) -> XError {
+    new_error(.Internal, message, [])
+}
+
+
+/// pflag boolean flags accept `--flag`, `--flag=true|false`, and the strconv.ParseBool
+/// spellings (1/0, t/f, TRUE...). The grammar declares them as optional-value options
+/// (`default_missing: "true"`) so the native parser accepts `--flag=VALUE`; this reads
+/// the value with pflag's spellings. `.Err` carries a usage error (exit 10).
+priv fn bool_flag(flag: str, value: Option<str>) -> Result<bool, XError> {
+    if value is .Some(v) {
+        if v == "1" || v == "t" || v == "T" || v == "true" || v == "TRUE" || v == "True" { return .Ok(true) }
+        if v == "0" || v == "f" || v == "F" || v == "false" || v == "FALSE" || v == "False" { return .Ok(false) }
+        let msg = "invalid value '"
+        msg.push(v)
+        msg.push("' for '")
+        msg.push(flag)
+        msg.push("': expected true or false")
+        return .Err(usage_error(msg))
+    }
+    .Ok(false)
+}
+
+priv fn set_bool(mut out: Cli, flag: str, value: Option<str>) -> bool {
+    match bool_flag(flag, value) {
+        .Ok(b) => b,
+        .Err(xe) => {
+            if out.error is .None { out.error = .Some(xe) }
+            false
+        },
+    }
+}
+
+priv fn apply_global(mut out: Cli, g: GlobalOpts) {
+    if g.config is .Some(v) {
+        out.config_set = true
+        out.config = v.clone()
+    }
+    if g.profile is .Some(v) {
+        out.profile_set = true
+        out.profile = v.clone()
+    }
+    if g.format is .Some(v) {
+        out.format_set = true
+        out.format = v.clone()
+    }
+    out.attrs = g.attr.clone()
+}
+
+priv fn show_help(mut out: Cli, text: str) {
+    out.help = true
+    out.help_text = text.clone()
+}
+
+/// Completion scripts come from the native generator. Like cobra, a missing or
+/// unknown shell prints the completion help and exits 0.
+priv fn completion_text(rest: Vec<str>) -> str {
+    if rest.len() > 0 {
+        let shell = rest[0].clone()
+        let spec = cli.describe<XsqlCli>("xsql")
+        if shell == "bash" { return cli.complete(spec, .Bash) }
+        if shell == "zsh" { return cli.complete(spec, .Zsh) }
+        if shell == "fish" { return cli.complete(spec, .Fish) }
+    }
+    native_help(["completion"])
+}
+
+priv fn help_topic(topic: Vec<str>) -> str {
+    // `xsql help [command...]`: show that command's native help; unknown topics show root help.
+    let args = topic.clone()
+    args.push("--help")
+    try {
+        let _ = cli.parse<XsqlCli>(args)?
+        native_help([])
+    } catch {
+        u => {
+            if u.kind is .Help { u.message.clone() } else { native_help([]) }
+        },
+    }
+}
+
+priv fn exact_args_error(want: u64, got: u64) -> XError {
+    usage_error("accepts $want arg(s), received $got")
+}
+
+/// Parses argv with the native `cli.Command` parser and maps the result onto `Cli`.
+pub fn parse_cli(argv: [str]) -> Cli {
+    let out = Cli { error: .None }
+    let args = normalize_short_equals(argv)
+    let parsed = try {
+        cli.parse<XsqlCli>(args.clone())?
+    } catch {
+        u => {
+            if u.kind is .Help {
+                show_help(mut out, u.message.clone())
+                return out
+            }
+            if u.kind is .Error(err) {
+                if err is .MissingSubcommand { cmd, .. } {
+                    if cmd == cli.ROOT_CMD {
+                        show_help(mut out, native_help([]))
+                        return out
+                    }
+                }
+            }
+            out.format = prescanned_format(args.clone())
+            out.format_set = out.format != "auto"
+            out.error = .Some(usage_error(first_line(u.message)))
+            return out
+        },
+    }
+    apply_global(mut out, parsed.global.clone())
+    match parsed.cmd {
+        .Query { unsafe_allow_write, allow_plaintext, query_timeout, max_rows, sql, .. } => {
+            out.command = "query"
+            out.unsafe_allow_write = set_bool(mut out, "--unsafe-allow-write", unsafe_allow_write)
+            out.allow_plaintext = set_bool(mut out, "--allow-plaintext", allow_plaintext)
+            if query_timeout is .Some(v) {
+                out.query_timeout_set = true
+                out.query_timeout = v
+            }
+            if max_rows is .Some(v) {
+                out.max_rows_set = true
+                out.max_rows = v
+            }
+            if sql.len() != 1 {
+                out.error = .Some(exact_args_error(1, sql.len()))
+            } else {
+                out.args = sql.clone()
+            }
+        },
+        .Profile { cmd } => {
+            out.command = "profile"
+            match cmd {
+                .Index { .. } => show_help(mut out, native_help(["profile"])),
+                .List { .. } => out.sub = "list",
+                .Show { names } => {
+                    out.sub = "show"
+                    if names.len() != 1 {
+                        out.error = .Some(exact_args_error(1, names.len()))
+                    } else {
+                        out.args.push("show")
+                        out.args.push(names[0].clone())
+                    }
+                },
+            }
+        },
+        .Schema { cmd } => {
+            out.command = "schema"
+            match cmd {
+                .Index { .. } => show_help(mut out, native_help(["schema"])),
+                .Dump { table, include_system, allow_plaintext, schema_timeout, .. } => {
+                    out.sub = "dump"
+                    if table is .Some(t) { out.table_pattern = t.clone() }
+                    out.include_system = set_bool(mut out, "--include-system", include_system)
+                    out.allow_plaintext = set_bool(mut out, "--allow-plaintext", allow_plaintext)
+                    if schema_timeout is .Some(v) {
+                        out.schema_timeout_set = true
+                        out.schema_timeout = v
+                    }
+                },
+            }
+        },
+        .Config { cmd } => {
+            out.command = "config"
+            match cmd {
+                .Index { .. } => show_help(mut out, native_help(["config"])),
+                .Init { path, .. } => {
+                    out.sub = "init"
+                    if path is .Some(p) { out.path = p.clone() }
+                },
+                .Set { args: args2 } => {
+                    out.sub = "set"
+                    if args2.len() != 2 {
+                        out.error = .Some(exact_args_error(2, args2.len()))
+                    } else {
+                        out.args.push("set")
+                        out.args.push(args2[0].clone())
+                        out.args.push(args2[1].clone())
+                    }
+                },
+            }
+        },
+        .Mcp { cmd } => {
+            out.command = "mcp"
+            match cmd {
+                .Index { .. } => show_help(mut out, native_help(["mcp"])),
+                .Server { transport, http_addr, http_auth_token, unsafe_allow_write, .. } => {
+                    out.sub = "server"
+                    if transport is .Some(t) {
+                        out.mcp_transport_set = true
+                        out.mcp_transport = t.clone()
+                    }
+                    if http_addr is .Some(a) {
+                        out.http_addr_set = true
+                        out.http_addr = a.clone()
+                    }
+                    if http_auth_token is .Some(t) {
+                        out.http_auth_token_set = true
+                        out.http_auth_token = t.clone()
+                    }
+                    out.unsafe_allow_write = set_bool(mut out, "--unsafe-allow-write", unsafe_allow_write)
+                },
+            }
+        },
+        .Stats { cmd } => {
+            out.command = "stats"
+            // stats defines its own -p/--profile (a stats filter), which shadows the global one.
+            if out.profile_set {
+                out.stats_profile = out.profile.clone()
+                out.profile = ""
+                out.profile_set = false
+            }
+            match cmd {
+                .Summary { json, .. } => out.stats_json = set_bool(mut out, "--json", json),
+                .Log { json, limit, .. } => {
+                    out.sub = "log"
+                    out.stats_json = set_bool(mut out, "--json", json)
+                    if limit is .Some(v) { out.stats_limit = v }
+                },
+                .Reset { json, .. } => {
+                    out.sub = "reset"
+                    out.stats_json = set_bool(mut out, "--json", json)
+                },
+            }
+        },
+        .Spec { .. } => out.command = "spec",
+        .Version { .. } => out.command = "version",
+        .Help { topic } => show_help(mut out, help_topic(topic.clone())),
+        .Completion { rest } => {
+            out.help = true
+            out.help_text = completion_text(rest.clone())
+        },
+        .Proxy { .. } => out.command = "proxy",
+        .Serve { .. } => out.command = "serve",
+        .Web { .. } => out.command = "web",
+    }
+    out
+}
