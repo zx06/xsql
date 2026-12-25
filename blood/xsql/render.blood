@@ -1,0 +1,333 @@
+/// JSON, YAML, table and CSV rendering for the CLI contract.
+namespace xsql
+
+@derive(Copy, Eq)
+pub enum Format { Auto, Json, Yaml, Table, Csv }
+
+pub fn parse_format(s: str) -> Option<Format> {
+    if s == "auto" { return .Some(.Auto) }
+    if s == "json" { return .Some(.Json) }
+    if s == "yaml" { return .Some(.Yaml) }
+    if s == "table" { return .Some(.Table) }
+    if s == "csv" { return .Some(.Csv) }
+    .None
+}
+
+pub fn resolve_auto(f: Format, stdout_tty: bool) -> Format {
+    if f is .Auto {
+        if stdout_tty { return .Table }
+        return .Json
+    }
+    f
+}
+
+@derive(Copy, Eq)
+pub enum TableKind { Generic, Query, ProfileList, Schema, IndentedJson }
+
+pub struct Rendered {
+    pub stdout: str,
+    pub stderr: str,
+}
+
+priv fn yaml_plain_ok(s: str) -> bool {
+    if s == "" { return false }
+    let lower = std.text.lower(s)
+    if lower == "true" || lower == "false" || lower == "null" || lower == "yes" || lower == "no" || lower == "on" || lower == "off" || lower == "~" { return false }
+    let parsed = try { std.text.parse_i64(s)? } catch { std.Overflow { .. } | std.Malformed { .. } => 0 }
+    let numeric = try { let _ = std.text.parse_i64(s)?; true } catch { std.Overflow { .. } | std.Malformed { .. } => false }
+    if numeric { return false }
+    let b0 = std.text.byte(s, 0)
+    if b0 == ' ' || b0 == '\'' || b0 == '"' || b0 == '-' || b0 == '?' || b0 == ':' || b0 == '{' || b0 == '[' || b0 == '&' || b0 == '*' || b0 == '!' || b0 == '|' || b0 == '>' || b0 == '%' || b0 == '@' || b0 == '`' { return false }
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b == '#' || b == '\n' || b == '\r' { return false }
+        if b == ':' && (i + 1 == s.len() || std.text.byte(s, i + 1) == ' ') { return false }
+    }
+    if s == "n" || s == "y" || s == "N" || s == "Y" { return false }
+    if std.text.byte(s, s.len() - 1) == ' ' { return false }
+    true
+}
+
+priv fn push_yaml_scalar(mut out: str, s: str) {
+    if yaml_plain_ok(s) {
+        out.push(s)
+        return
+    }
+    if s == "" {
+        out.push("\"\"")
+        return
+    }
+    // Prefer single quotes unless the string contains a single quote.
+    let has_single = false
+    let needs_double = false
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b == '\'' { has_single = true }
+        if b < 32 { needs_double = true }
+    }
+    let lower = std.text.lower(s)
+    let numeric = try { let _ = std.text.parse_i64(s)?; true } catch { std.Overflow { .. } | std.Malformed { .. } => false }
+    if numeric || lower == "true" || lower == "false" || lower == "null" || s == "n" || s == "y" {
+        push_json_string(mut out, s)
+        return
+    }
+    if has_single || needs_double {
+        push_json_string(mut out, s)
+        return
+    }
+    out.push("'")
+    out.push(s)
+    out.push("'")
+}
+
+priv fn indent(mut out: str, n: u64) {
+    for _ in 0..n { out.push(" ") }
+}
+
+priv fn yaml_is_scalar(v: Json) -> bool {
+    match v {
+        .Array(_) | .Object(_) => false,
+        .Null | .Bool(_) | .Int(_) | .Float(_) | .Str(_) => true,
+    }
+}
+
+priv fn push_yaml_scalar_value(mut out: str, v: Json) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(n) => out.push("$n"),
+        .Float(f) => out.push(std.text.show(f)),
+        .Str(s) => push_yaml_scalar(mut out, s),
+        .Array(_) | .Object(_) => (),
+    }
+}
+
+priv fn push_yaml(mut out: str, v: Json, level: u64) {
+    match v {
+        .Array(items) => {
+            if items.len() == 0 {
+                out.push("[]")
+                return
+            }
+            for item in items {
+                indent(mut out, level * 4)
+                out.push("- ")
+                if yaml_is_scalar(item) {
+                    push_yaml_scalar_value(mut out, item)
+                    out.push("\n")
+                } else if item is .Object(fields) {
+                    if fields.len() == 0 {
+                        out.push("{}")
+                        out.push("\n")
+                    } else {
+                        let first = true
+                        for f in fields {
+                            if !first {
+                                indent(mut out, level * 4 + 2)
+                            }
+                            first = false
+                            push_yaml_scalar(mut out, f.key)
+                            out.push(":")
+                            if yaml_is_scalar(f.value) {
+                                out.push(" ")
+                                push_yaml_scalar_value(mut out, f.value)
+                                out.push("\n")
+                            } else {
+                                out.push("\n")
+                                push_yaml(mut out, f.value, level + 1)
+                            }
+                        }
+                    }
+                } else {
+                    out.push("\n")
+                    push_yaml(mut out, item, level + 1)
+                }
+            }
+        },
+        .Object(fields) => {
+            if fields.len() == 0 {
+                out.push("{}")
+                out.push("\n")
+                return
+            }
+            for f in fields {
+                indent(mut out, level * 4)
+                push_yaml_scalar(mut out, f.key)
+                out.push(":")
+                if yaml_is_scalar(f.value) {
+                    out.push(" ")
+                    push_yaml_scalar_value(mut out, f.value)
+                    out.push("\n")
+                } else if f.value is .Array(items) && items.len() == 0 {
+                    out.push(" []\n")
+                } else if f.value is .Object(inner) && inner.len() == 0 {
+                    out.push(" {}\n")
+                } else {
+                    out.push("\n")
+                    push_yaml(mut out, f.value, level + 1)
+                }
+            }
+        },
+        .Null | .Bool(_) | .Int(_) | .Float(_) | .Str(_) => {
+            push_yaml_scalar_value(mut out, v)
+            out.push("\n")
+        },
+    }
+}
+
+pub fn encode_yaml(v: Json) -> str {
+    let out = ""
+    push_yaml(mut out, v, 0)
+    out
+}
+
+pub fn cell_text(v: Json) -> str {
+    match v {
+        .Null => "<null>",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(n) => "$n",
+        .Float(f) => std.text.show(f),
+        .Str(s) => s.clone(),
+        .Array(_) | .Object(_) => encode_json(v),
+    }
+}
+
+priv fn rune_len(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        let w: u64 = 1
+        if b >= 240 { w = 4 } else if b >= 224 { w = 3 } else if b >= 192 { w = 2 }
+        i = i + w
+        n = n + 1
+    }
+    n
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let len = rune_len(s)
+    if width > len {
+        for _ in 0..(width - len) { out.push(" ") }
+    }
+    out
+}
+
+pub fn render_table_rows(columns: [str], rows: [Vec<str>]) -> str {
+    let widths: Vec<u64> = []
+    for c in columns { widths.push(rune_len(c)) }
+    for row in rows {
+        for i in 0..row.len() {
+            if i < widths.len() {
+                let w = rune_len(row[i])
+                if w > widths[i] { widths[i] = w }
+            }
+        }
+    }
+    let out = ""
+    for i in 0..columns.len() {
+        if i > 0 { out.push("  ") }
+        if i + 1 == columns.len() { out.push(columns[i]) } else { out.push(pad_right(columns[i], widths[i])) }
+    }
+    out.push("\n")
+    for i in 0..columns.len() {
+        if i > 0 { out.push("  ") }
+        let dashes = ""
+        for _ in 0..rune_len(columns[i]) { dashes.push("-") }
+        if i + 1 == columns.len() { out.push(dashes) } else { out.push(pad_right(dashes, widths[i])) }
+    }
+    out.push("\n")
+    for row in rows {
+        for i in 0..columns.len() {
+            if i > 0 { out.push("  ") }
+            let cell = if i < row.len() { row[i].clone() } else { "" }
+            if i + 1 == columns.len() { out.push(cell) } else { out.push(pad_right(cell, widths[i])) }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn csv_escape(s: str) -> str {
+    let quote = false
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b == ',' || b == '"' || b == '\n' || b == '\r' { quote = true }
+    }
+    if !quote { return s.clone() }
+    let out = "\""
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b == '"' { out.push("\"\"") } else { out.push(s[i..i+1]) }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn render_csv_rows(columns: [str], rows: [Vec<str>]) -> str {
+    let out = ""
+    for i in 0..columns.len() {
+        if i > 0 { out.push(",") }
+        out.push(csv_escape(columns[i]))
+    }
+    out.push("\n")
+    for row in rows {
+        for i in 0..row.len() {
+            if i > 0 { out.push(",") }
+            out.push(csv_escape(row[i]))
+        }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn csv_cell(v: Json) -> str {
+    match v {
+        .Null => "",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(n) => "$n",
+        .Float(f) => std.text.show(f),
+        .Str(s) => s.clone(),
+        .Array(_) | .Object(_) => encode_json(v),
+    }
+}
+
+pub fn push_indent_json(mut out: str, v: Json, level: u64) {
+    match v {
+        .Object(fields) => {
+            if fields.len() == 0 { out.push("{"); out.push("}"); return }
+            out.push("{\n")
+            for i in 0..fields.len() {
+                indent(mut out, (level + 1) * 2)
+                push_json_string(mut out, fields[i].key)
+                out.push(": ")
+                push_indent_json(mut out, fields[i].value, level + 1)
+                if i + 1 < fields.len() { out.push(",") }
+                out.push("\n")
+            }
+            indent(mut out, level * 2)
+            out.push("}")
+        },
+        .Array(items) => {
+            if items.len() == 0 { out.push("[]"); return }
+            out.push("[\n")
+            for i in 0..items.len() {
+                indent(mut out, (level + 1) * 2)
+                push_indent_json(mut out, items[i], level + 1)
+                if i + 1 < items.len() { out.push(",") }
+                out.push("\n")
+            }
+            indent(mut out, level * 2)
+            out.push("]")
+        },
+        .Null | .Bool(_) | .Int(_) | .Float(_) | .Str(_) => push_json(mut out, v),
+    }
+}
+
+pub fn encode_indent_json(v: Json) -> str {
+    let out = ""
+    push_indent_json(mut out, v, 0)
+    out.push("\n")
+    out
+}

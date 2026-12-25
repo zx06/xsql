@@ -1,0 +1,361 @@
+/// Convert command results into contract JSON and rendered output.
+namespace xsql
+
+pub fn query_json(data: QueryData) -> Json {
+    let columns: Vec<Json> = [json_str(c) for c in data.columns]
+    let rows: Vec<Json> = []
+    for row in data.rows {
+        let fields: Vec<JsonField> = []
+        for i in 0..data.columns.len() {
+            let value = if i < row.len() { row[i].clone() } else { Json.Null }
+            let key = data.columns[i].clone()
+            let replaced = false
+            for f in mut fields {
+                if f.key == key {
+                    f.value = value.clone()
+                    replaced = true
+                }
+            }
+            if !replaced { fields.push(json_field(key, value)) }
+        }
+        rows.push(sorted_object(fields))
+    }
+    let out: Vec<JsonField> = [
+        json_field("columns", .Array(columns)),
+        json_field("rows", .Array(rows)),
+    ]
+    if data.truncated {
+        out.push(json_field("truncated", .Bool(true)))
+    }
+    if data.row_count != 0 {
+        out.push(json_field("row_count", .Int(data.row_count)))
+    }
+    if data.truncated {
+        out.push(json_field("max_rows", .Int(data.max_rows)))
+        out.push(json_field("truncated_reason", .Str("max_rows")))
+        out.push(json_field("hint", .Str(build_truncation_hint("max_rows"))))
+    }
+    .Object(out)
+}
+
+pub fn schema_json(dump: SchemaDump) -> Json {
+    let tables: Vec<Json> = []
+    for t in dump.tables {
+        let cols: Vec<Json> = []
+        for c in t.columns {
+            let fields: Vec<JsonField> = [
+                json_field("name", json_str(c.name)),
+                json_field("type", json_str(c.col_type)),
+                json_field("nullable", .Bool(c.nullable)),
+            ]
+            if c.default_value != "" { fields.push(json_field("default", json_str(c.default_value))) }
+            if c.comment != "" { fields.push(json_field("comment", json_str(c.comment))) }
+            fields.push(json_field("primary_key", .Bool(c.primary_key)))
+            cols.push(.Object(fields))
+        }
+        let fields: Vec<JsonField> = [
+            json_field("schema", json_str(t.schema)),
+            json_field("name", json_str(t.name)),
+        ]
+        if t.comment != "" { fields.push(json_field("comment", json_str(t.comment))) }
+        fields.push(json_field("columns", .Array(cols)))
+        if t.indexes.len() > 0 {
+            let indexes: Vec<Json> = []
+            for idx in t.indexes {
+                let icols: Vec<Json> = [json_str(c) for c in idx.columns]
+                indexes.push(.Object([
+                    json_field("name", json_str(idx.name)),
+                    json_field("columns", .Array(icols)),
+                    json_field("unique", .Bool(idx.unique)),
+                    json_field("primary", .Bool(idx.primary)),
+                ]))
+            }
+            fields.push(json_field("indexes", .Array(indexes)))
+        }
+        if t.foreign_keys.len() > 0 {
+            let fks: Vec<Json> = []
+            for fk in t.foreign_keys {
+                let cols2: Vec<Json> = [json_str(c) for c in fk.columns]
+                let refs: Vec<Json> = [json_str(c) for c in fk.referenced_columns]
+                fks.push(.Object([
+                    json_field("name", json_str(fk.name)),
+                    json_field("columns", .Array(cols2)),
+                    json_field("referenced_table", json_str(fk.referenced_table)),
+                    json_field("referenced_columns", .Array(refs)),
+                ]))
+            }
+            fields.push(json_field("foreign_keys", .Array(fks)))
+        }
+        tables.push(.Object(fields))
+    }
+    .Object([
+        json_field("database", json_str(dump.database)),
+        json_field("tables", .Array(tables)),
+    ])
+}
+
+priv fn query_cells(data: QueryData) -> (Vec<str>, Vec<Vec<str>>, bool) {
+    let rows: Vec<Vec<str>> = []
+    for row in data.rows {
+        let cells: Vec<str> = []
+        for i in 0..data.columns.len() {
+            let value = if i < row.len() { row[i].clone() } else { Json.Null }
+            cells.push(cell_text(value))
+        }
+        rows.push(cells)
+    }
+    (data.columns.clone(), rows, false)
+}
+
+pub fn render_query(format: Format, data: QueryData) -> Rendered {
+    let payload = query_json(data)
+    if format is .Csv {
+        let cols = data.columns.clone()
+        let rows: Vec<Vec<str>> = []
+        for row in data.rows {
+            let cells: Vec<str> = []
+            for i in 0..cols.len() {
+                let value = if i < row.len() { row[i].clone() } else { Json.Null }
+                cells.push(csv_cell(value))
+            }
+            rows.push(cells)
+        }
+        let stderr = ""
+        if data.truncated {
+            stderr = "xsql: query result truncated (max_rows); "
+            stderr.push(build_truncation_hint("max_rows"))
+            stderr.push("\n")
+        }
+        return Rendered { stdout: render_csv_rows(cols.view_of(), rows.view_of()), stderr }
+    }
+    if format is .Table {
+        let cols = data.columns.clone()
+        let rows: Vec<Vec<str>> = []
+        for row in data.rows {
+            let cells: Vec<str> = []
+            for i in 0..cols.len() {
+                let value = if i < row.len() { row[i].clone() } else { Json.Null }
+                cells.push(cell_text(value))
+            }
+            rows.push(cells)
+        }
+        let out = render_table_rows(cols.view_of(), rows.view_of())
+        let suffix = "rows"
+        out.push("\n(${data.row_count} $suffix)\n")
+        if data.truncated {
+            out.push("(truncated at max_rows=${data.max_rows}; showing ${data.row_count} rows)\n")
+            out.push("hint: ")
+            out.push(build_truncation_hint("max_rows"))
+            out.push("\n")
+        }
+        return Rendered { stdout: out, stderr: "" }
+    }
+    let env = success_envelope(payload)
+    if format is .Yaml {
+        return Rendered { stdout: encode_yaml(env), stderr: "" }
+    }
+    Rendered { stdout: encode_json_line(env), stderr: "" }
+}
+
+pub fn render_success(format: Format, data: Json, kind: TableKind) -> Rendered {
+    if format is .Yaml {
+        return Rendered { stdout: encode_yaml(success_envelope(data)), stderr: "" }
+    }
+    if format is .Table {
+        if kind is .IndentedJson {
+            return Rendered { stdout: encode_indent_json(data), stderr: "" }
+        }
+        if kind is .ProfileList {
+            return Rendered { stdout: render_profile_list_table(data), stderr: "" }
+        }
+        if kind is .Schema {
+            return Rendered { stdout: render_schema_table(data), stderr: "" }
+        }
+        return Rendered { stdout: render_kv_table(data), stderr: "" }
+    }
+    if format is .Csv {
+        return Rendered { stdout: render_generic_csv(data), stderr: "" }
+    }
+    Rendered { stdout: encode_json_line(success_envelope(data)), stderr: "" }
+}
+
+pub fn render_error(format: Format, xe: XError) -> Rendered {
+    let env = error_envelope(xe)
+    if format is .Yaml { return Rendered { stdout: encode_yaml(env), stderr: "" } }
+    if format is .Table {
+        let out = "Error ["
+        out.push(xe.code.text())
+        out.push("]: ")
+        out.push(xe.message)
+        out.push("\n")
+        return Rendered { stdout: out, stderr: "" }
+    }
+    if format is .Csv {
+        let out = "error,"
+        out.push(xe.code.text())
+        out.push(",")
+        out.push(csv_escape_public(xe.message))
+        out.push("\n")
+        return Rendered { stdout: out, stderr: "" }
+    }
+    Rendered { stdout: encode_json_line(env), stderr: "" }
+}
+
+pub fn csv_escape_public(s: str) -> str {
+    let quote = false
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b == ',' || b == '"' || b == 10 || b == 13 { quote = true }
+    }
+    if !quote { return s.clone() }
+    let out = "\""
+    for i in 0..s.len() {
+        if std.text.byte(s, i) == '"' { out.push("\"\"") } else { out.push(s[i..i+1]) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn render_kv_table(data: Json) -> str {
+    if data is .Object(fields) {
+        let sorted = sort_object_keys(mut fields.clone())
+        let out = ""
+        let width = 0
+        for f in sorted {
+            let w = f.key.len()
+            if w > width { width = w }
+        }
+        for f in sorted {
+            out.push(pad_key(f.key, width))
+            out.push("  ")
+            out.push(cell_text(f.value))
+            out.push("\n")
+        }
+        return out
+    }
+    encode_indent_json(data)
+}
+
+priv fn pad_key(s: str, width: u64) -> str {
+    let out = s.clone()
+    if width > s.len() {
+        for _ in 0..(width - s.len()) { out.push(" ") }
+    }
+    out
+}
+
+priv fn field_str(fields: [JsonField], key: str) -> str {
+    if object_get(fields, key) is .Some(v) {
+        if v is .Str(s) { return s }
+    }
+    ""
+}
+
+priv fn render_profile_list_table(data: Json) -> str {
+    let fields = match data { .Object(fields) => fields, _ => return encode_indent_json(data) }
+    let cfg = field_str(fields.view_of(), "config_path")
+    let profiles = object_get(fields.view_of(), "profiles") ?? .Array([])
+    let rows: Vec<Vec<str>> = []
+    if profiles is .Array(items) {
+        for item in items {
+            if item is .Object(p) {
+                rows.push([field_str(p.view_of(), "name"), field_str(p.view_of(), "description"), field_str(p.view_of(), "db"), field_str(p.view_of(), "mode")])
+            }
+        }
+    }
+    let out = ""
+    if cfg != "" {
+        out.push("Config: ")
+        out.push(cfg)
+        out.push("\n\n")
+    }
+    out.push(render_table_rows(["NAME", "DESCRIPTION", "DB", "MODE"], rows.view_of()))
+    let suffix = if rows.len() == 1 { "profile" } else { "profiles" }
+    out.push("\n(${rows.len()} $suffix)\n")
+    out
+}
+
+priv fn render_schema_table(data: Json) -> str {
+    let fields = match data { .Object(fields) => fields, _ => return encode_indent_json(data) }
+    let database = field_str(fields.view_of(), "database")
+    let out = ""
+    if database != "" {
+        out.push("Database: ")
+        out.push(database)
+        out.push("\n\n")
+    }
+    let tables = object_get(fields.view_of(), "tables") ?? .Array([])
+    let count: u64 = 0
+    if tables is .Array(items) {
+        for i in 0..items.len() {
+            if i > 0 { out.push("\n") }
+            if items[i] is .Object(t) {
+                let schema = field_str(t.view_of(), "schema")
+                let name = field_str(t.view_of(), "name")
+                let comment = field_str(t.view_of(), "comment")
+                let header = name.clone()
+                if schema != "" && schema != database {
+                    header = schema
+                    header.push(".")
+                    header.push(name)
+                }
+                if comment != "" {
+                    header.push(" (")
+                    header.push(comment)
+                    header.push(")")
+                }
+                out.push("Table: ")
+                out.push(header)
+                out.push("\n")
+                let cols = object_get(t.view_of(), "columns") ?? .Array([])
+                if cols is .Array(col_items) && col_items.len() > 0 {
+                    out.push("  Columns:\n")
+                    let rows: Vec<Vec<str>> = []
+                    for col in col_items {
+                        if col is .Object(c) {
+                            let default_val = field_str(c.view_of(), "default")
+                            if default_val == "" { default_val = "-" }
+                            let cmt = field_str(c.view_of(), "comment")
+                            if cmt == "" { cmt = "-" }
+                            let pk = ""
+                            if object_get(c.view_of(), "primary_key") is .Some(v) {
+                                if v is .Bool(true) { pk = "✓" }
+                            }
+                            let nullable = "false"
+                            if object_get(c.view_of(), "nullable") is .Some(v) {
+                                if v is .Bool(true) { nullable = "true" }
+                            }
+                            rows.push([field_str(c.view_of(), "name"), field_str(c.view_of(), "type"), nullable, default_val, cmt, pk])
+                        }
+                    }
+                    let table = render_table_rows(["name", "type", "nullable", "default", "comment", "pk"], rows.view_of())
+                    for line in std.text.split(table, "\n") {
+                        if line != "" {
+                            out.push("    ")
+                            out.push(line)
+                            out.push("\n")
+                        }
+                    }
+                }
+            }
+            count = count + 1
+        }
+    }
+    let suffix = if count == 1 { "table" } else { "tables" }
+    out.push("\n($count $suffix)\n")
+    out
+}
+
+priv fn render_generic_csv(data: Json) -> str {
+    if data is .Object(fields) {
+        let sorted = sort_object_keys(mut fields.clone())
+        let keys: Vec<str> = []
+        let vals: Vec<str> = []
+        for f in sorted {
+            keys.push(f.key.clone())
+            vals.push(csv_cell(f.value))
+        }
+        return render_csv_rows(keys.view_of(), [vals])
+    }
+    ""
+}

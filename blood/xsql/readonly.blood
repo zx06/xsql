@@ -1,0 +1,450 @@
+/// Conservative read-only SQL check matching the Go baseline lexer.
+namespace xsql
+
+@derive(Copy, Eq)
+priv enum TokKind { Keyword, Ident, Str, Number, Operator, Semicolon, Unknown }
+
+priv struct Tok {
+    priv kind: TokKind,
+    priv value: str,
+}
+
+priv fn byte_at(s: str, i: u64) -> u8 {
+    if i >= s.len() { return 0 }
+    std.text.byte(s, i)
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_letter(b: u8) -> bool { (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b >= 128 }
+
+priv fn is_op(b: u8) -> bool {
+    b == '+' || b == '-' || b == '*' || b == '/' || b == '=' || b == '<' || b == '>' || b == '!' || b == '~' || b == '|' || b == '&' || b == '%' || b == '^' || b == '@' || b == '#' || b == '?' || b == ':'
+}
+
+priv fn is_bom(s: str, i: u64) -> bool {
+    i + 2 < s.len() && byte_at(s, i) == 0xEF && byte_at(s, i + 1) == 0xBB && byte_at(s, i + 2) == 0xBF
+}
+
+priv fn allowed_first(word: str) -> bool {
+    word == "SELECT" || word == "SHOW" || word == "DESCRIBE" || word == "DESC" || word == "EXPLAIN" || word == "WITH" || word == "TABLE" || word == "VALUES"
+}
+
+priv fn forbidden_keyword(word: str) -> bool {
+    word == "INSERT" || word == "UPDATE" || word == "DELETE" || word == "CREATE" || word == "ALTER" || word == "DROP" || word == "TRUNCATE" || word == "GRANT" || word == "REVOKE" || word == "CALL" || word == "DO" || word == "COPY" || word == "MERGE" || word == "UPSERT" || word == "EXECUTE" || word == "PREPARE" || word == "DEALLOCATE" || word == "SET" || word == "BEGIN" || word == "COMMIT" || word == "ROLLBACK" || word == "SAVEPOINT" || word == "RELEASE" || word == "LOCK" || word == "UNLOCK" || word == "LOAD" || word == "REPLACE" || word == "INTO" || word == "OUTFILE" || word == "DUMPFILE"
+}
+
+priv fn common_keyword(word: str) -> bool {
+    let words: Vec<str> = ["FROM", "WHERE", "AND", "OR", "NOT", "NULL", "IS", "IN", "EXISTS", "AS", "ON", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "CROSS", "GROUP", "BY", "ORDER", "HAVING", "LIMIT", "OFFSET", "UNION", "ALL", "DISTINCT", "CASE", "WHEN", "THEN", "ELSE", "END", "CAST", "CONVERT", "LIKE", "BETWEEN", "XOR", "IF", "ELSEIF", "WHILE", "FOR", "LOOP", "RETURN", "FUNCTION", "PROCEDURE", "TRIGGER", "VIEW", "INDEX", "SCHEMA", "DATABASE", "TABLESPACE", "SEQUENCE", "DOMAIN", "TYPE", "DEFAULT", "PRIMARY", "KEY", "FOREIGN", "SHARE", "REFERENCES", "UNIQUE", "CHECK", "CONSTRAINT", "CASCADE", "RESTRICT", "COLLATE", "ESCAPE", "REGEXP", "RLIKE"]
+    for w in words {
+        if w == word { return true }
+    }
+    false
+}
+
+priv fn is_keyword(word: str) -> bool {
+    allowed_first(word) || forbidden_keyword(word) || common_keyword(word)
+}
+
+priv struct Scan {
+    priv text: str,
+    priv next: u64,
+    priv closed: bool,
+}
+
+priv fn parse_quoted(sql: str, start: u64, quote: u8) -> Scan {
+    let i = start + 1
+    let n = sql.len()
+    let result = ""
+    while i < n {
+        let b = byte_at(sql, i)
+        if b == quote {
+            if i + 1 < n && byte_at(sql, i + 1) == quote {
+                result.push(sql[i..i+1])
+                i = i + 2
+                continue
+            }
+            return Scan { text: result, next: i + 1, closed: true }
+        }
+        if quote != '`' && b == '\\' && i + 1 < n {
+            let next = byte_at(sql, i + 1)
+            if next == quote || next == '\\' {
+                result.push(sql[i+1..i+2])
+                i = i + 2
+                continue
+            }
+        }
+        result.push(sql[i..i+1])
+        i = i + 1
+    }
+    Scan { text: result, next: i, closed: false }
+}
+
+priv fn parse_dollar(sql: str, start: u64) -> Scan {
+    if byte_at(sql, start) != '$' { return Scan { text: "", next: start, closed: false } }
+    let tag_start = start + 1
+    let tag_end = tag_start
+    let n = sql.len()
+    while tag_end < n {
+        let b = byte_at(sql, tag_end)
+        if is_letter(b) || is_digit(b) || b == '_' { tag_end = tag_end + 1 } else { break }
+    }
+    if tag_end >= n || byte_at(sql, tag_end) != '$' { return Scan { text: "", next: start, closed: false } }
+    let tag = sql[tag_start..tag_end].clone()
+    let closing = ""
+    closing.push("$")
+    closing.push(tag)
+    closing.push("$")
+    let content_start = tag_end + 1
+    let i = content_start
+    while i < n {
+        if i + closing.len() <= n && sql[i..i+closing.len()] == closing {
+            return Scan { text: sql[content_start..i].clone(), next: i + closing.len(), closed: true }
+        }
+        i = i + 1
+    }
+    Scan { text: "", next: start, closed: false }
+}
+
+priv struct Tokens {
+    priv items: Vec<Tok>,
+    priv error: str,
+}
+
+priv fn tokenize(sql: str) -> Tokens {
+    let tokens: Vec<Tok> = []
+    let i = 0
+    let n = sql.len()
+    while i < n {
+        if is_bom(sql, i) { i = i + 3; continue }
+        let b = byte_at(sql, i)
+        if is_space(b) { i = i + 1; continue }
+        if b == '#' || (b == '-' && i + 1 < n && byte_at(sql, i + 1) == '-') {
+            while i < n && byte_at(sql, i) != 10 { i = i + 1 }
+            continue
+        }
+        if b == '/' && i + 1 < n && byte_at(sql, i + 1) == '*' {
+            i = i + 2
+            let closed = false
+            while i + 1 < n {
+                if byte_at(sql, i) == '*' && byte_at(sql, i + 1) == '/' {
+                    i = i + 2
+                    closed = true
+                    break
+                }
+                i = i + 1
+            }
+            if !closed { return Tokens { items: tokens, error: "unclosed block comment" } }
+            continue
+        }
+        if b == '\'' {
+            let scan = parse_quoted(sql, i, '\'')
+            if !scan.closed { return Tokens { items: tokens, error: "unclosed string literal" } }
+            tokens.push(Tok { kind: .Str, value: scan.text })
+            i = scan.next
+            continue
+        }
+        if b == '"' {
+            let scan = parse_quoted(sql, i, '"')
+            if !scan.closed { return Tokens { items: tokens, error: "unclosed quoted identifier or string" } }
+            tokens.push(Tok { kind: .Str, value: scan.text })
+            i = scan.next
+            continue
+        }
+        if b == '`' {
+            let scan = parse_quoted(sql, i, '`')
+            if !scan.closed { return Tokens { items: tokens, error: "unclosed backtick identifier" } }
+            tokens.push(Tok { kind: .Ident, value: scan.text })
+            i = scan.next
+            continue
+        }
+        if b == '$' {
+            let scan = parse_dollar(sql, i)
+            if scan.closed {
+                tokens.push(Tok { kind: .Str, value: scan.text })
+                i = scan.next
+                continue
+            }
+        }
+        if b == ';' {
+            tokens.push(Tok { kind: .Semicolon, value: ";" })
+            i = i + 1
+            continue
+        }
+        if is_digit(b) || (b == '.' && i + 1 < n && is_digit(byte_at(sql, i + 1))) {
+            let start = i
+            while i < n {
+                let c = byte_at(sql, i)
+                if is_digit(c) || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' { i = i + 1 } else { break }
+            }
+            tokens.push(Tok { kind: .Number, value: sql[start..i].clone() })
+            continue
+        }
+        if is_letter(b) || b == '_' {
+            let start = i
+            while i < n {
+                let c = byte_at(sql, i)
+                if is_letter(c) || is_digit(c) || c == '_' || c == '$' { i = i + 1 } else { break }
+            }
+            let original = sql[start..i].clone()
+            let upper = std.text.upper(original)
+            if is_keyword(upper) {
+                tokens.push(Tok { kind: .Keyword, value: upper })
+            } else {
+                tokens.push(Tok { kind: .Ident, value: original })
+            }
+            continue
+        }
+        if is_op(b) {
+            let start = i
+            while i < n && is_op(byte_at(sql, i)) { i = i + 1 }
+            tokens.push(Tok { kind: .Operator, value: sql[start..i].clone() })
+            continue
+        }
+        tokens.push(Tok { kind: .Unknown, value: sql[i..i+1].clone() })
+        i = i + 1
+    }
+    Tokens { items: tokens, error: "" }
+}
+
+priv fn has_multiple(tokens: [Tok]) -> bool {
+    let stmt_count: u64 = 0
+    let content = false
+    for tok in tokens {
+        match tok.kind {
+            .Keyword | .Ident | .Str | .Number => content = true,
+            .Semicolon => {
+                if content {
+                    stmt_count = stmt_count + 1u64
+                    content = false
+                }
+            },
+            .Operator | .Unknown => (),
+        }
+    }
+    if content { stmt_count = stmt_count + 1u64 }
+    stmt_count > 1
+}
+
+priv fn keywords_of(tokens: [Tok]) -> Vec<str> {
+    let out: Vec<str> = []
+    for tok in tokens {
+        if tok.kind is .Keyword { out.push(tok.value.clone()) }
+    }
+    out
+}
+
+priv fn has_sequence(keywords: [str], seq: [str]) -> bool {
+    if seq.len() == 0 || keywords.len() < seq.len() { return false }
+    let last = keywords.len() - seq.len()
+    for i in 0..=last {
+        let matched = true
+        for j in 0..seq.len() {
+            if keywords[i + j] != seq[j] { matched = false; break }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn has_share_lock(tokens: [Tok]) -> bool {
+    let keywords = keywords_of(tokens)
+    has_sequence(keywords.view_of(), ["FOR", "SHARE"]) || has_sequence(keywords.view_of(), ["FOR", "KEY", "SHARE"])
+}
+
+priv fn has_user_var(tokens: [Tok]) -> bool {
+    let n = tokens.len()
+    for i in 0..n {
+        if !(tokens[i].kind is .Operator) || tokens[i].value != "@" { continue }
+        if i + 2 >= n { continue }
+        if !(tokens[i + 1].kind is .Ident) { continue }
+        if tokens[i + 2].kind is .Operator && tokens[i + 2].value == ":=" { return true }
+    }
+    false
+}
+
+priv fn is_data_mod(value: str) -> bool { value == "INSERT" || value == "UPDATE" || value == "DELETE" }
+
+priv fn has_write_in_cte(tokens: [Tok]) -> bool {
+    let in_cte = false
+    let depth: i64 = 0
+    let n = tokens.len()
+    for i in 0..n {
+        if tokens[i].value == "WITH" { in_cte = true; continue }
+        if !in_cte { continue }
+        if tokens[i].value == "(" {
+            depth = depth + 1
+        } else if tokens[i].value == ")" {
+            depth = depth - 1
+            if depth == 0 && i + 1 < n {
+                let next = tokens[i + 1].value
+                if next == "INSERT" || next == "UPDATE" || next == "DELETE" { return true }
+                if next == "SELECT" { return false }
+            }
+        } else if depth > 0 && is_data_mod(tokens[i].value) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_leading(s: str) -> str {
+    let cur = s.clone()
+    loop {
+        cur = std.text.trim_start(cur)
+        if is_bom(cur, 0) { cur = cur[3..cur.len()].clone(); continue }
+        if cur.starts_with("--") || cur.starts_with("#") {
+            let found = false
+            for i in 0..cur.len() {
+                if byte_at(cur, i) == 10 {
+                    cur = cur[i+1..cur.len()].clone()
+                    found = true
+                    break
+                }
+            }
+            if !found { return "" }
+            continue
+        }
+        if cur.starts_with("/*") {
+            let found = false
+            if cur.len() >= 2 {
+                for i in 0..cur.len() - 1 {
+                    if byte_at(cur, i) == '*' && byte_at(cur, i + 1) == '/' {
+                        cur = cur[i+2..cur.len()].clone()
+                        found = true
+                        break
+                    }
+                }
+            }
+            if !found { return "" }
+            continue
+        }
+        return cur
+    }
+}
+
+priv fn skip_string_or_comment(s: str, mut i: u64) -> (u64, bool) {
+    if i >= s.len() { return (i, true) }
+    let b = byte_at(s, i)
+    if b == '#' || (b == '-' && i + 1 < s.len() && byte_at(s, i + 1) == '-') {
+        while i < s.len() && byte_at(s, i) != 10 { i = i + 1 }
+        return (i, true)
+    }
+    if b == '/' && i + 1 < s.len() && byte_at(s, i + 1) == '*' {
+        i = i + 2
+        while i + 1 < s.len() {
+            if byte_at(s, i) == '*' && byte_at(s, i + 1) == '/' { return (i + 2, true) }
+            i = i + 1
+        }
+        return (i, false)
+    }
+    if b == '\'' || b == '"' {
+        let quote = b
+        i = i + 1
+        while i < s.len() {
+            if byte_at(s, i) == '\\' && i + 1 < s.len() { i = i + 2; continue }
+            if byte_at(s, i) != quote { i = i + 1; continue }
+            if i + 1 < s.len() && byte_at(s, i + 1) == quote { i = i + 2; continue }
+            return (i + 1, true)
+        }
+        return (i, false)
+    }
+    if b == '`' {
+        i = i + 1
+        while i < s.len() {
+            if byte_at(s, i) == '`' { return (i + 1, true) }
+            i = i + 1
+        }
+        return (i, false)
+    }
+    (i, true)
+}
+
+priv fn unwrap_outer(s: str) -> Option<str> {
+    let cur = std.text.trim(s)
+    if cur.ends_with(";") {
+        cur = std.text.trim(cur[0..cur.len()-1])
+    }
+    if cur.len() < 2 || byte_at(cur, 0) != '(' { return .None }
+    let depth: i64 = 0
+    let i = 0
+    let last = cur.len() - 1
+    while i < cur.len() {
+        let skipped = skip_string_or_comment(cur, mut i)
+        if !skipped.1 { return .None }
+        i = skipped.0
+        if i >= cur.len() { break }
+        let ch = byte_at(cur, i)
+        if ch == '(' {
+            depth = depth + 1
+        } else if ch == ')' {
+            depth = depth - 1
+            if depth < 0 { return .None }
+            if depth == 0 {
+                if i != last { return .None }
+                return .Some(std.text.trim(cur[1..i]))
+            }
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub struct ReadOnlyVerdict {
+    pub ok: bool,
+    pub reason: str,
+}
+
+pub fn is_read_only_sql(sql: str) -> ReadOnlyVerdict {
+    let trimmed_all = std.text.trim(sql)
+    if trimmed_all == "" { return ReadOnlyVerdict { ok: false, reason: "empty" } }
+    let trimmed = strip_leading(sql)
+    if trimmed == "" { return ReadOnlyVerdict { ok: false, reason: "empty_after_comment" } }
+    if byte_at(trimmed, 0) == '(' {
+        if unwrap_outer(trimmed) is .Some(inner) {
+            return is_read_only_sql(inner)
+        }
+        return ReadOnlyVerdict { ok: false, reason: "invalid_outer_paren" }
+    }
+    if !is_letter(byte_at(trimmed, 0)) { return ReadOnlyVerdict { ok: false, reason: "non_letter_start" } }
+    let toks = tokenize(sql)
+    if toks.error != "" {
+        let reason = "tokenize_error: "
+        reason.push(toks.error)
+        return ReadOnlyVerdict { ok: false, reason }
+    }
+    if has_multiple(toks.items.view_of()) { return ReadOnlyVerdict { ok: false, reason: "multiple_statements" } }
+    let first = ""
+    for tok in toks.items {
+        if tok.kind is .Keyword { first = tok.value.clone(); break }
+    }
+    if first == "" { return ReadOnlyVerdict { ok: false, reason: "no_keyword" } }
+    if !allowed_first(first) {
+        let reason = "forbidden_start: "
+        reason.push(first)
+        return ReadOnlyVerdict { ok: false, reason }
+    }
+    for tok in toks.items {
+        if tok.kind is .Keyword && forbidden_keyword(tok.value) {
+            let reason = "forbidden_keyword: "
+            reason.push(tok.value)
+            return ReadOnlyVerdict { ok: false, reason }
+        }
+    }
+    if has_share_lock(toks.items.view_of()) { return ReadOnlyVerdict { ok: false, reason: "forbidden_share_lock" } }
+    if has_user_var(toks.items.view_of()) { return ReadOnlyVerdict { ok: false, reason: "forbidden_user_var_assignment" } }
+    if first == "WITH" && has_write_in_cte(toks.items.view_of()) {
+        return ReadOnlyVerdict { ok: false, reason: "cte_write_operation" }
+    }
+    ReadOnlyVerdict { ok: true, reason: first }
+}
+
+pub fn enforce_read_only(sql: str, unsafe_allow_write: bool) -> Option<XError> {
+    if unsafe_allow_write { return .None }
+    let verdict = is_read_only_sql(sql)
+    if verdict.ok { return .None }
+    .Some(new_error(.ROBlocked, "write blocked by read-only policy", [detail_str("reason", verdict.reason)]))
+}

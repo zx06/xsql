@@ -1,0 +1,422 @@
+/// Structured errors matching the Go baseline contract (docs/error-contract.md).
+namespace xsql
+
+pub const SCHEMA_VERSION: i64 = 1
+
+@derive(Copy, Eq, Show)
+pub enum Code {
+    CfgNotFound,
+    CfgInvalid,
+    SecretNotFound,
+    SSHAuthFailed,
+    SSHHostKeyMismatch,
+    SSHDialFailed,
+    DBDriverUnsupported,
+    DBConnectFailed,
+    DBAuthFailed,
+    DBExecFailed,
+    ROBlocked,
+    PortInUse,
+    AuthRequired,
+    AuthInvalid,
+    Internal,
+}
+
+pub fn Code.text(c: Code) -> str {
+    match c {
+        .CfgNotFound => "XSQL_CFG_NOT_FOUND",
+        .CfgInvalid => "XSQL_CFG_INVALID",
+        .SecretNotFound => "XSQL_SECRET_NOT_FOUND",
+        .SSHAuthFailed => "XSQL_SSH_AUTH_FAILED",
+        .SSHHostKeyMismatch => "XSQL_SSH_HOSTKEY_MISMATCH",
+        .SSHDialFailed => "XSQL_SSH_DIAL_FAILED",
+        .DBDriverUnsupported => "XSQL_DB_DRIVER_UNSUPPORTED",
+        .DBConnectFailed => "XSQL_DB_CONNECT_FAILED",
+        .DBAuthFailed => "XSQL_DB_AUTH_FAILED",
+        .DBExecFailed => "XSQL_DB_EXEC_FAILED",
+        .ROBlocked => "XSQL_RO_BLOCKED",
+        .PortInUse => "XSQL_PORT_IN_USE",
+        .AuthRequired => "XSQL_AUTH_REQUIRED",
+        .AuthInvalid => "XSQL_AUTH_INVALID",
+        .Internal => "XSQL_INTERNAL",
+    }
+}
+
+pub fn Code.exit_code(c: Code) -> u8 {
+    match c {
+        .CfgNotFound | .CfgInvalid | .SecretNotFound | .AuthRequired | .AuthInvalid => 2u8,
+        .SSHAuthFailed | .SSHHostKeyMismatch | .SSHDialFailed | .DBDriverUnsupported | .DBConnectFailed | .DBAuthFailed => 3u8,
+        .ROBlocked => 4u8,
+        .DBExecFailed => 5u8,
+        .PortInUse | .Internal => 10u8,
+    }
+}
+
+pub fn all_codes() -> Vec<str> {
+    let out: Vec<str> = [
+    "XSQL_CFG_NOT_FOUND",
+    "XSQL_CFG_INVALID",
+    "XSQL_SECRET_NOT_FOUND",
+    "XSQL_SSH_AUTH_FAILED",
+    "XSQL_SSH_HOSTKEY_MISMATCH",
+    "XSQL_SSH_DIAL_FAILED",
+    "XSQL_DB_DRIVER_UNSUPPORTED",
+    "XSQL_DB_CONNECT_FAILED",
+    "XSQL_DB_AUTH_FAILED",
+    "XSQL_DB_EXEC_FAILED",
+    "XSQL_RO_BLOCKED",
+    "XSQL_PORT_IN_USE",
+    "XSQL_AUTH_REQUIRED",
+    "XSQL_AUTH_INVALID",
+    "XSQL_INTERNAL",
+    ]
+    out
+}
+
+/// One `details` entry. Values are strings, booleans or integers, as in the Go baseline.
+pub enum Detail {
+    Str(str),
+    Bool(bool),
+    Int(i64),
+}
+
+pub struct DetailField {
+    pub key: str,
+    pub value: Detail,
+}
+
+/// Structured error. `cause` is kept for classification only and never serialized.
+pub struct XError {
+    pub code: Code,
+    pub message: str,
+    pub details: Vec<DetailField>,
+    /// PostgreSQL SQLSTATE of the cause, when the cause was a server error.
+    pub pg_code: Option<str>,
+    /// Cause text, used for message-based classification.
+    pub cause: Option<str>,
+    pub network: NetworkCause,
+}
+
+@derive(Copy, Eq)
+pub enum NetworkCause {
+    None,
+    Timeout,
+    Failed,
+    Refused,
+}
+
+pub fn detail_str(key: str, value: str) -> DetailField {
+    DetailField { key: key.clone(), value: .Str(value.clone()) }
+}
+
+pub fn detail_int(key: str, value: i64) -> DetailField {
+    DetailField { key: key.clone(), value: .Int(value) }
+}
+
+pub fn detail_bool(key: str, value: bool) -> DetailField {
+    DetailField { key: key.clone(), value: .Bool(value) }
+}
+
+pub fn no_details() -> Vec<DetailField> { [] }
+
+priv fn has_detail(details: [DetailField], key: str) -> bool {
+    for d in details {
+        if d.key == key { return true }
+    }
+    false
+}
+
+pub fn detail_lookup(details: [DetailField], key: str) -> Option<str> {
+    for d in details {
+        if d.key == key {
+            match d.value {
+                .Str(s) => return .Some(s.clone()),
+                .Bool(_) | .Int(_) => return .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn merge_details(mut base: Vec<DetailField>, additions: Vec<DetailField>) -> Vec<DetailField> {
+    for a in additions {
+        if !has_detail(base.view_of(), a.key) { base.push(a.clone()) }
+    }
+    base.clone()
+}
+
+pub fn new_error(code: Code, message: str, details: Vec<DetailField>) -> XError {
+    let xe: XError = XError { code, message: message.clone(), details: details.clone(), pg_code: .None, cause: .None, network: .None }
+    enrich(xe)
+}
+
+pub fn wrap_error(code: Code, message: str, details: Vec<DetailField>, cause: str) -> XError {
+    let xe: XError = XError { code, message: message.clone(), details: details.clone(), pg_code: .None, cause: .Some(cause.clone()), network: .None }
+    enrich(xe)
+}
+
+pub fn wrap_pg_error(code: Code, message: str, details: Vec<DetailField>, sqlstate: str, cause: str) -> XError {
+    let xe: XError = XError { code, message: message.clone(), details: details.clone(), pg_code: .Some(sqlstate.clone()), cause: .Some(cause.clone()), network: .None }
+    enrich(xe)
+}
+
+pub fn wrap_network_error(code: Code, message: str, details: Vec<DetailField>, cause: str, network: NetworkCause) -> XError {
+    let xe: XError = XError { code, message: message.clone(), details: details.clone(), pg_code: .None, cause: .Some(cause.clone()), network }
+    enrich(xe)
+}
+
+priv const HINT_UNKNOWN_TABLE_PG: str = "Table or schema not found; use MCP `schema_list_tables` or `xsql schema dump` to list tables, then fix the SQL."
+priv const HINT_UNKNOWN_COLUMN: str = "Column not found; run `xsql schema dump --table <name>` to inspect columns, then fix the SQL."
+priv const HINT_SYNTAX_PG: str = "Fix SQL syntax; compare with the profile dialect (pg) and re-run."
+priv const HINT_PERMISSION_DENIED: str = "Insufficient database privileges; use a read-only SELECT or ask for a profile with required grants."
+priv const HINT_AUTH_FAILED: str = "Authentication failed; verify profile username/password or keyring secret reference for this profile."
+priv const HINT_READ_ONLY_WRITE_PG: str = "Write blocked in read-only transaction; set profile `unsafe_allow_write: true` AND pass `--unsafe-allow-write` on query or MCP server startup."
+priv const HINT_DUPLICATE_KEY_PG: str = "Duplicate key conflict; adjust values or constraints if writes are explicitly allowed."
+priv const HINT_PG_CONNECTION: str = "Cannot reach PostgreSQL; verify profile host/port, sslmode, and ssh_proxy settings."
+priv const HINT_QUERY_TIMEOUT_PG: str = "Query canceled or lock timeout; narrow the query, add LIMIT, or retry later."
+priv const HINT_SERIALIZATION_PG: str = "Serialization or deadlock failure; retry the read query or simplify concurrent access."
+priv const HINT_DB_OTHER: str = "Database returned an error; inspect native_code and message, adjust SQL or connection settings."
+pub const HINT_QUERY_RESULT_TRUNCATED: str = "Result truncated by max_rows; add SQL LIMIT/OFFSET, use aggregation, or run MCP `schema_list_tables` or `xsql schema dump` for schema discovery."
+pub const HINT_MCP_RESPONSE_TRUNCATED: str = "Result truncated to fit MCP max_response_bytes; narrow the query with LIMIT or filters."
+
+pub fn build_truncation_hint(reason: str) -> str {
+    let parts: Vec<str> = []
+    if reason == "" || reason.contains("max_rows") { parts.push(HINT_QUERY_RESULT_TRUNCATED.clone()) }
+    if reason.contains("max_response_bytes") { parts.push(HINT_MCP_RESPONSE_TRUNCATED.clone()) }
+    if parts.len() == 0 { return HINT_QUERY_RESULT_TRUNCATED }
+    std.text.join(parts, " ")
+}
+
+pub fn normalize_dialect(d: str) -> str {
+    let lower: str = std.text.lower(d.trim())
+    if lower == "mysql" || lower == "mariadb" { return "mysql" }
+    if lower == "pg" || lower == "postgres" || lower == "postgresql" { return "pg" }
+    lower
+}
+
+priv fn dialect_from_details(details: [DetailField]) -> str {
+    match detail_lookup(details, "dialect") {
+        .Some(d) => return normalize_dialect(d),
+        .None => (),
+    }
+    match detail_lookup(details, "db") {
+        .Some(d) => normalize_dialect(d),
+        .None => "",
+    }
+}
+
+priv struct Classification {
+    priv category: str,
+    priv native_code: str,
+    priv native_code_kind: str,
+    priv hint: str,
+    priv retryable: bool,
+}
+
+priv fn classify_pg_code(code: str) -> Classification {
+    let category: str = "other"
+    let hint: str = HINT_DB_OTHER
+    let retryable: bool = false
+    if code == "42P01" || code == "3F000" {
+        category = "unknown_table"
+        hint = HINT_UNKNOWN_TABLE_PG
+    } else if code == "42703" {
+        category = "unknown_column"
+        hint = HINT_UNKNOWN_COLUMN
+    } else if code == "42601" || code == "42803" || code == "42809" {
+        category = "syntax_error"
+        hint = HINT_SYNTAX_PG
+    } else if code == "28P01" || code == "28000" {
+        category = "auth_failed"
+        hint = HINT_AUTH_FAILED
+    } else if code == "42501" {
+        category = "permission_denied"
+        hint = HINT_PERMISSION_DENIED
+    } else if code == "57014" || code == "55P03" {
+        category = "timeout"
+        hint = HINT_QUERY_TIMEOUT_PG
+        retryable = true
+    } else if code == "25006" || code == "25007" {
+        category = "read_only_violation"
+        hint = HINT_READ_ONLY_WRITE_PG
+    } else if code == "23505" {
+        category = "duplicate_key"
+        hint = HINT_DUPLICATE_KEY_PG
+    } else if code == "08000" || code == "08001" || code == "08003" || code == "08006" || code == "57P01" || code == "53300" {
+        category = "connection"
+        hint = HINT_PG_CONNECTION
+        retryable = true
+    } else if code == "40001" || code == "40P01" {
+        category = "timeout"
+        hint = HINT_SERIALIZATION_PG
+        retryable = true
+    }
+    Classification { category, native_code: code.clone(), native_code_kind: "pg_sqlstate", hint, retryable }
+}
+
+priv fn classify_pg_message(msg: str) -> Option<Classification> {
+    let lower: str = std.text.lower(msg)
+    if lower.contains("password authentication failed") || lower.contains("authentication failed") {
+        return .Some(Classification { category: "auth_failed", native_code: "", native_code_kind: "pg_sqlstate", hint: HINT_AUTH_FAILED, retryable: false })
+    }
+    if lower.contains("does not exist") && lower.contains("relation") {
+        return .Some(Classification { category: "unknown_table", native_code: "", native_code_kind: "pg_sqlstate", hint: HINT_UNKNOWN_TABLE_PG, retryable: false })
+    }
+    if lower.contains("column") && lower.contains("does not exist") {
+        return .Some(Classification { category: "unknown_column", native_code: "", native_code_kind: "pg_sqlstate", hint: HINT_UNKNOWN_COLUMN, retryable: false })
+    }
+    if lower.contains("syntax error") {
+        return .Some(Classification { category: "syntax_error", native_code: "", native_code_kind: "pg_sqlstate", hint: HINT_SYNTAX_PG, retryable: false })
+    }
+    .None
+}
+
+priv fn classification_details(dialect: str, c: Classification) -> Vec<DetailField> {
+    let out: Vec<DetailField> = []
+    out.push(detail_str("category", c.category))
+    out.push(detail_bool("retryable", c.retryable))
+    if c.hint != "" { out.push(detail_str("hint", c.hint)) }
+    if dialect != "" { out.push(detail_str("dialect", dialect)) }
+    if c.native_code != "" { out.push(detail_str("native_code", c.native_code)) }
+    if c.native_code_kind != "" { out.push(detail_str("native_code_kind", c.native_code_kind)) }
+    out
+}
+
+priv fn network_classification(n: NetworkCause) -> Option<Classification> {
+    match n {
+        .None => .None,
+        .Timeout => .Some(Classification { category: "timeout", native_code: "", native_code_kind: "", hint: "Network timeout; verify host reachability, ssh_proxy, and firewall rules, then retry.", retryable: true }),
+        .Failed => .Some(Classification { category: "connection", native_code: "", native_code_kind: "", hint: "Network connection failed; verify profile host/port and ssh_proxy settings.", retryable: true }),
+        .Refused => .Some(Classification { category: "connection", native_code: "", native_code_kind: "", hint: "Connection refused or reset; verify the database is listening and profile port is correct.", retryable: true }),
+    }
+}
+
+priv fn is_readonly_unrecognized(reason: str) -> bool {
+    if reason == "no_keyword" || reason == "non_letter_start" || reason == "empty" || reason == "empty_after_comment" || reason == "invalid_outer_paren" || reason == "multiple_statements" { return true }
+    reason.starts_with("tokenize_error:")
+}
+
+priv fn guidance_for(xe: XError) -> Vec<DetailField> {
+    let out: Vec<DetailField> = []
+    match xe.code {
+        .ROBlocked => {
+            let reason: str = detail_lookup(xe.details.view_of(), "reason") ?? ""
+            if is_readonly_unrecognized(reason) {
+                out.push(detail_str("category", "unrecognized_statement"))
+                out.push(detail_bool("retryable", false))
+                out.push(detail_str("hint", "Statement not recognized as read-only SQL; check spelling and syntax (must start with an allowed read-only keyword such as SELECT)."))
+                return out
+            }
+            let hint: str = "Writes require profile `unsafe_allow_write: true` AND `--unsafe-allow-write` on `xsql query` or MCP server startup."
+            if reason.starts_with("forbidden_keyword:") || reason.starts_with("cte_write_operation") {
+                hint = "Statement contains a write keyword blocked by read-only policy; use SELECT-only SQL, or enable profile `unsafe_allow_write` and `--unsafe-allow-write` if the user explicitly requested writes."
+            } else if reason.starts_with("forbidden_start:") {
+                hint = "Statement starts with a non-read-only command; use SELECT-only SQL, or enable profile `unsafe_allow_write` and `--unsafe-allow-write` if the user explicitly requested writes."
+            }
+            out.push(detail_str("category", "read_only_blocked"))
+            out.push(detail_bool("retryable", false))
+            out.push(detail_str("hint", hint))
+            out
+        },
+        .DBExecFailed => {
+            let dialect: str = dialect_from_details(xe.details.view_of())
+            if xe.cause is .Some(cause) {
+                if xe.pg_code is .Some(sqlstate) {
+                    return classification_details(dialect, classify_pg_code(sqlstate))
+                }
+                if dialect == "pg" {
+                    if classify_pg_message(cause) is .Some(c) { return classification_details(dialect, c) }
+                }
+                if network_classification(xe.network) is .Some(c) { return classification_details(dialect, c) }
+            }
+            out.push(detail_str("category", "other"))
+            out.push(detail_bool("retryable", false))
+            out.push(detail_str("hint", "Query execution failed; verify SQL against schema (try `xsql schema dump`) and dialect-specific syntax."))
+            out
+        },
+        .DBConnectFailed | .DBAuthFailed => {
+            let dialect: str = dialect_from_details(xe.details.view_of())
+            if xe.cause is .Some(cause) {
+                if xe.pg_code is .Some(sqlstate) {
+                    return classification_details(dialect, classify_pg_code(sqlstate))
+                }
+                if dialect == "pg" {
+                    if classify_pg_message(cause) is .Some(c) { return classification_details(dialect, c) }
+                }
+                if network_classification(xe.network) is .Some(c) { return classification_details(dialect, c) }
+                let lower: str = std.text.lower(cause)
+                if xe.code is .DBAuthFailed || lower.contains("access denied") || lower.contains("password authentication failed") {
+                    out.push(detail_str("category", "auth_failed"))
+                    out.push(detail_bool("retryable", false))
+                    out.push(detail_str("hint", HINT_AUTH_FAILED))
+                    if dialect != "" { out.push(detail_str("dialect", dialect)) }
+                    return out
+                }
+            }
+            out.push(detail_str("category", "connection"))
+            out.push(detail_bool("retryable", true))
+            out.push(detail_str("hint", "Database connection failed; check profile host, port, database name, credentials, and ssh_proxy settings."))
+            if dialect != "" { out.push(detail_str("dialect", dialect)) }
+            out
+        },
+        .DBDriverUnsupported => {
+            out.push(detail_str("category", "config"))
+            out.push(detail_bool("retryable", false))
+            out.push(detail_str("hint", "Unsupported database driver; set profile `db` to `mysql` or `pg`."))
+            out
+        },
+        .SSHDialFailed | .SSHAuthFailed | .SSHHostKeyMismatch => {
+            out.push(detail_str("category", "connection"))
+            let retryable: bool = true
+            if xe.code is .SSHAuthFailed {
+                out.push(detail_str("hint", "SSH authentication failed; verify ssh user, private key, and keyring-stored passphrase for the profile or ssh_proxy."))
+                retryable = false
+            } else if xe.code is .SSHHostKeyMismatch {
+                out.push(detail_str("hint", "SSH host key mismatch; update known_hosts or fix ssh host. Avoid `--ssh-skip-known-hosts-check` unless explicitly accepted."))
+                retryable = false
+            } else {
+                out.push(detail_str("hint", "SSH dial failed; verify ssh_proxy host, port, and network path to the bastion."))
+            }
+            out.push(detail_bool("retryable", retryable))
+            out
+        },
+        .CfgNotFound | .CfgInvalid | .SecretNotFound => {
+            let reason: str = detail_lookup(xe.details.view_of(), "reason") ?? ""
+            if reason == "table_not_found" {
+                out.push(detail_str("category", "unknown_table"))
+                out.push(detail_bool("retryable", false))
+                out.push(detail_str("hint", "Table not found; call MCP tool `schema_list_tables` (or `xsql schema dump` / `schema describe`) to list valid tables, then retry with the correct name or `table_pattern`."))
+                return out
+            }
+            out.push(detail_bool("retryable", false))
+            out.push(detail_str("category", "config"))
+            if xe.code is .CfgNotFound {
+                out.push(detail_str("hint", "Config file missing; run `xsql config init` or pass `--config` with a valid path."))
+            } else if xe.code is .SecretNotFound {
+                out.push(detail_str("hint", "Secret not found in OS keyring; set the secret or use `--allow-plaintext` only when explicitly permitted."))
+            } else {
+                out.push(detail_str("hint", "Invalid configuration; run `xsql profile show <name>` and fix the reported field."))
+            }
+            out
+        },
+        .PortInUse => {
+            out.push(detail_str("category", "connection"))
+            out.push(detail_bool("retryable", false))
+            out.push(detail_str("hint", "Local port is already in use; specify a different port or `--local-port 0` for auto-assignment."))
+            out
+        },
+        .AuthRequired | .AuthInvalid => {
+            out.push(detail_str("category", "auth_failed"))
+            out.push(detail_bool("retryable", false))
+            out.push(detail_str("hint", "Provide a valid `Authorization: Bearer <token>` header matching the configured auth token."))
+            out
+        },
+        .Internal => out,
+    }
+}
+
+priv fn enrich(xe: XError) -> XError {
+    let additions: Vec<DetailField> = guidance_for(xe)
+    let merged: Vec<DetailField> = merge_details(mut xe.details.clone(), additions)
+    XError { code: xe.code, message: xe.message.clone(), details: merged, pg_code: xe.pg_code.clone(), cause: xe.cause.clone(), network: xe.network }
+}

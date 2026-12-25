@@ -1,0 +1,267 @@
+/// Usage statistics stored as JSONL.
+namespace xsql
+
+pub struct Attr {
+    pub key: str,
+    pub value: str,
+}
+
+pub struct StatsRecord {
+    pub ts: str,
+    pub cmd: str,
+    pub profile: str,
+    pub ok: bool,
+    pub duration_ms: i64,
+    pub error_code: str,
+    pub sql: str,
+    pub attrs: Vec<Attr>,
+}
+
+pub fn parse_attrs(cli_attrs: [str], env_attr: str) -> Vec<Attr> {
+    let attrs: Vec<Attr> = []
+    if env_attr != "" {
+        for pair in std.text.split(env_attr, ",") {
+            let trimmed = std.text.trim(pair)
+            if trimmed == "" { continue }
+            if trimmed.contains("=") {
+                let parts = std.text.splitn(trimmed, "=", 2)
+                if parts.len() == 2 {
+                    let k = std.text.trim(parts[0])
+                    let v = std.text.trim(parts[1])
+                    if k != "" && v != "" { set_attr(mut attrs, k, v) }
+                }
+            }
+        }
+    }
+    for pair in cli_attrs {
+        if pair.contains("=") {
+            let parts = std.text.splitn(pair, "=", 2)
+            if parts.len() == 2 {
+                let k = std.text.trim(parts[0])
+                let v = std.text.trim(parts[1])
+                if k != "" && v != "" { set_attr(mut attrs, k, v) }
+            }
+        }
+    }
+    attrs
+}
+
+priv fn set_attr(mut attrs: Vec<Attr>, key: str, value: str) {
+    for a in mut attrs {
+        if a.key == key {
+            a.value = value.clone()
+            return
+        }
+    }
+    attrs.push(Attr { key: key.clone(), value: value.clone() })
+}
+
+priv fn attr_key_ok(key: str) -> bool {
+    if key == "" { return false }
+    for i in 0..key.len() {
+        let b = std.text.byte(key, i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn validate_attrs(attrs: [Attr]) -> Option<XError> {
+    for a in attrs {
+        if !attr_key_ok(a.key) {
+            let msg = "attribute key must match [a-zA-Z0-9_-], got \""
+            msg.push(a.key)
+            msg.push("\"")
+            return .Some(new_error(.CfgInvalid, msg, []))
+        }
+    }
+    .None
+}
+
+pub fn stats_path(file_path: str, home: str) -> str {
+    if file_path == "" {
+        if home == "" { return "stats.jsonl" }
+        return join_path(join_path(join_path(home, ".config"), "xsql"), "stats.jsonl")
+    }
+    if file_path.starts_with("~/") {
+        return join_path(home, file_path[2..file_path.len()].clone())
+    }
+    file_path.clone()
+}
+
+pub fn load_stats(path: str) -> Vec<StatsRecord> needs { std.sys.Fs } {
+    let text = read_text_file(path)
+    let records: Vec<StatsRecord> = []
+    if text is .Err(_) { return records }
+    let body = match text { .Ok(s) => s, .Err(_) => "" }
+    for line in std.text.split(body, "\n") {
+        if std.text.trim(line) == "" { continue }
+        let parsed = try { parse_json_text(line)? } catch { std.json.Bad { .. } => continue }
+        if parsed is .Object(fields) {
+            records.push(record_from_json(fields))
+        }
+    }
+    records
+}
+
+priv fn jstr(fields: [JsonField], key: str) -> str {
+    if object_get(fields, key) is .Some(v) {
+        if v is .Str(s) { return s }
+    }
+    ""
+}
+
+priv fn record_from_json(fields: Vec<JsonField>) -> StatsRecord {
+    let ok = false
+    if object_get(fields.view_of(), "ok") is .Some(v) {
+        if v is .Bool(b) { ok = b }
+    }
+    let duration = 0
+    if object_get(fields.view_of(), "duration_ms") is .Some(v) {
+        if v is .Int(n) { duration = n }
+    }
+    let attrs: Vec<Attr> = []
+    if object_get(fields.view_of(), "attrs") is .Some(v) {
+        if v is .Object(items) {
+            for f in items {
+                if f.value is .Str(s) { attrs.push(Attr { key: f.key.clone(), value: s.clone() }) }
+            }
+        }
+    }
+    StatsRecord {
+        ts: jstr(fields.view_of(), "ts"),
+        cmd: jstr(fields.view_of(), "cmd"),
+        profile: jstr(fields.view_of(), "profile"),
+        ok,
+        duration_ms: duration,
+        error_code: jstr(fields.view_of(), "error_code"),
+        sql: jstr(fields.view_of(), "sql"),
+        attrs,
+    }
+}
+
+pub fn record_json(r: StatsRecord) -> Json {
+    let fields: Vec<JsonField> = [
+        json_field("ts", json_str(r.ts)),
+        json_field("cmd", json_str(r.cmd)),
+        json_field("profile", json_str(r.profile)),
+        json_field("ok", .Bool(r.ok)),
+        json_field("duration_ms", .Int(r.duration_ms)),
+    ]
+    if r.error_code != "" { fields.push(json_field("error_code", json_str(r.error_code))) }
+    if r.sql != "" { fields.push(json_field("sql", json_str(r.sql))) }
+    if r.attrs.len() > 0 {
+        let attrs: Vec<JsonField> = []
+        for a in r.attrs { attrs.push(json_field(a.key, json_str(a.value))) }
+        fields.push(json_field("attrs", sorted_object(attrs)))
+    }
+    .Object(fields)
+}
+
+pub fn append_stats(path: str, record: StatsRecord) needs { std.sys.Fs } {
+    let existing = read_text_file(path)
+    let body = if existing is .Ok(s) { s } else { "" }
+    let dir = parent_dir(path)
+    if dir != "" { let _ = ensure_dir(dir) }
+    body.push(encode_json(record_json(record)))
+    body.push("\n")
+    let _ = try { std.sys.write_text(path, body)? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn reset_stats(path: str) needs { std.sys.Fs } {
+    if path_exists(path) {
+        let _ = try { std.sys.write_text(path, "")? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+priv fn attrs_key(attrs: [Attr]) -> str {
+    let names: Vec<str> = [a.key.clone() for a in attrs]
+    let names = sort_attr_names(mut names)
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(",") }
+        out.push(names[i])
+        out.push("=")
+        for a in attrs {
+            if a.key == names[i] { out.push(a.value) }
+        }
+    }
+    out
+}
+
+priv fn sort_attr_names(mut names: Vec<str>) -> Vec<str> {
+    let n = names.len()
+    if n < 2 { return names.clone() }
+    for i in 1..n {
+        let j = i
+        while j > 0 {
+            if names[j] < names[j - 1] {
+                let tmp = names[j].clone()
+                names[j] = names[j - 1].clone()
+                names[j - 1] = tmp
+                j = j - 1
+            } else { break }
+        }
+    }
+    names.clone()
+}
+
+pub struct Agg {
+    pub cmd: str,
+    pub profile: str,
+    pub attrs: Vec<Attr>,
+    pub ok: i64,
+    pub fail: i64,
+    pub avg_ms: i64,
+}
+
+pub fn aggregate_stats(records: [StatsRecord], profile: str) -> Vec<Agg> {
+    let out: Vec<Agg> = []
+    for r in records {
+        if profile != "" && r.profile != profile { continue }
+        let key = attrs_key(r.attrs.view_of())
+        let found = false
+        for a in mut out {
+            if a.cmd == r.cmd && a.profile == r.profile && attrs_key(a.attrs.view_of()) == key {
+                if r.ok { a.ok = a.ok + 1 } else { a.fail = a.fail + 1 }
+                a.avg_ms = a.avg_ms + r.duration_ms
+                found = true
+            }
+        }
+        if !found {
+            out.push(Agg {
+                cmd: r.cmd.clone(),
+                profile: r.profile.clone(),
+                attrs: r.attrs.clone(),
+                ok: if r.ok { 1 } else { 0 },
+                fail: if r.ok { 0 } else { 1 },
+                avg_ms: r.duration_ms,
+            })
+        }
+    }
+    for a in mut out {
+        let total = a.ok + a.fail
+        if total > 0 { a.avg_ms = a.avg_ms / total }
+    }
+    out
+}
+
+pub fn agg_json(items: [Agg]) -> Json {
+    let records: Vec<Json> = []
+    for a in items {
+        let fields: Vec<JsonField> = [
+            json_field("cmd", json_str(a.cmd)),
+            json_field("profile", json_str(a.profile)),
+        ]
+        if a.attrs.len() > 0 {
+            let attrs: Vec<JsonField> = []
+            for at in a.attrs { attrs.push(json_field(at.key, json_str(at.value))) }
+            fields.push(json_field("attrs", sorted_object(attrs)))
+        }
+        fields.push(json_field("ok", .Int(a.ok)))
+        fields.push(json_field("fail", .Int(a.fail)))
+        fields.push(json_field("avg_ms", .Int(a.avg_ms)))
+        records.push(.Object(fields))
+    }
+    .Object([json_field("records", .Array(records))])
+}

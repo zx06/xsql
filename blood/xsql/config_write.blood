@@ -1,0 +1,247 @@
+/// Config init and config set, writing the same YAML shape as the Go baseline.
+namespace xsql
+
+priv fn yaml_quote(s: str) -> str {
+    if s == "" { return "\"\"" }
+    let plain = true
+    let b0 = std.text.byte(s, 0)
+    if b0 == ' ' || b0 == '*' || b0 == '\'' || b0 == '"' { plain = false }
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b == ':' || b == '#' || b == '\n' { plain = false }
+    }
+    if plain { return s.clone() }
+    let out = "\""
+    out.push(s)
+    out.push("\"")
+    out
+}
+
+priv fn bool_text(b: bool) -> str { if b { "true" } else { "false" } }
+
+pub fn emit_config(cfg: ConfigFile) -> str {
+    let out = ""
+    if cfg.ssh_proxies.len() == 0 {
+        out.push("ssh_proxies: {}\n")
+    } else {
+        out.push("ssh_proxies:\n")
+        let names = sorted_names_proxy(cfg.ssh_proxies)
+        for name in names {
+            if find_proxy(cfg.ssh_proxies.view_of(), name) is .Some(p) {
+                out.push("    ")
+                out.push(name)
+                out.push(":\n")
+                out.push("        host: "); out.push(yaml_quote(p.host)); out.push("\n")
+                out.push("        port: ${p.port}\n")
+                out.push("        user: "); out.push(yaml_quote(p.user)); out.push("\n")
+                out.push("        identity_file: "); out.push(yaml_quote(p.identity_file)); out.push("\n")
+                out.push("        passphrase: "); out.push(yaml_quote(p.passphrase)); out.push("\n")
+                out.push("        known_hosts_file: "); out.push(yaml_quote(p.known_hosts_file)); out.push("\n")
+                out.push("        skip_host_key: "); out.push(bool_text(p.skip_host_key)); out.push("\n")
+            }
+        }
+    }
+    if cfg.profiles.len() == 0 {
+        out.push("profiles: {}\n")
+    } else {
+        out.push("profiles:\n")
+        let names = sorted_names_profile(cfg.profiles)
+        for name in names {
+            if find_profile(cfg.profiles.view_of(), name) is .Some(p) {
+                out.push("    ")
+                out.push(name)
+                out.push(":\n")
+                out.push("        description: "); out.push(yaml_quote(p.description)); out.push("\n")
+                out.push("        format: "); out.push(yaml_quote(p.format)); out.push("\n")
+                out.push("        db: "); out.push(yaml_quote(p.db)); out.push("\n")
+                out.push("        dsn: "); out.push(yaml_quote(p.dsn)); out.push("\n")
+                out.push("        host: "); out.push(yaml_quote(p.host)); out.push("\n")
+                out.push("        port: ${p.port}\n")
+                out.push("        user: "); out.push(yaml_quote(p.user)); out.push("\n")
+                out.push("        password: "); out.push(yaml_quote(p.password)); out.push("\n")
+                out.push("        database: "); out.push(yaml_quote(p.database)); out.push("\n")
+                out.push("        allow_plaintext: "); out.push(bool_text(p.allow_plaintext)); out.push("\n")
+                out.push("        unsafe_allow_write: "); out.push(bool_text(p.unsafe_allow_write)); out.push("\n")
+                out.push("        query_timeout: ${p.query_timeout}\n")
+                out.push("        schema_timeout: ${p.schema_timeout}\n")
+                out.push("        max_rows: ${p.max_rows}\n")
+                out.push("        ssh_proxy: "); out.push(yaml_quote(p.ssh_proxy)); out.push("\n")
+                out.push("        local_port: ${p.local_port}\n")
+            }
+        }
+    }
+    out.push("mcp:\n")
+    out.push("    transport: "); out.push(yaml_quote(cfg.mcp.transport)); out.push("\n")
+    out.push("    http:\n")
+    out.push("        addr: "); out.push(yaml_quote(cfg.mcp.http.addr)); out.push("\n")
+    out.push("        auth_token: "); out.push(yaml_quote(cfg.mcp.http.auth_token)); out.push("\n")
+    out.push("        allow_plaintext_token: "); out.push(bool_text(cfg.mcp.http.allow_plaintext_token)); out.push("\n")
+    out.push("    max_rows: ${cfg.mcp.max_rows}\n")
+    out.push("    max_rows_limit: ${cfg.mcp.max_rows_limit}\n")
+    out.push("    max_response_bytes: ${cfg.mcp.max_response_bytes}\n")
+    out.push("web:\n")
+    out.push("    http:\n")
+    out.push("        addr: \"\"\n")
+    out.push("        auth_token: \"\"\n")
+    out.push("        allow_plaintext_token: false\n")
+    out.push("stats:\n")
+    out.push("    enabled: "); out.push(bool_text(cfg.stats.enabled)); out.push("\n")
+    out.push("    log_sql: "); out.push(bool_text(cfg.stats.log_sql)); out.push("\n")
+    out.push("    file_path: "); out.push(yaml_quote(cfg.stats.file_path)); out.push("\n")
+    out.push("    retention_days: ${cfg.stats.retention_days}\n")
+    out
+}
+
+priv fn less_text(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ca = std.text.byte(a, i)
+        let cb = std.text.byte(b, i)
+        if ca < cb { return true }
+        if ca > cb { return false }
+    }
+    a.len() < b.len()
+}
+
+priv fn sorted_names_profile(profiles: [NamedProfile]) -> Vec<str> {
+    let names: Vec<str> = [p.name.clone() for p in profiles]
+    sort_strings(mut names)
+}
+
+priv fn sorted_names_proxy(proxies: [NamedProxy]) -> Vec<str> {
+    let names: Vec<str> = [p.name.clone() for p in proxies]
+    sort_strings(mut names)
+}
+
+priv fn sort_strings(mut names: Vec<str>) -> Vec<str> {
+    let n = names.len()
+    if n < 2 { return names.clone() }
+    for i in 1..n {
+        let j = i
+        while j > 0 {
+            if less_text(names[j], names[j - 1]) {
+                let tmp = names[j].clone()
+                names[j] = names[j - 1].clone()
+                names[j - 1] = tmp
+                j = j - 1
+            } else { break }
+        }
+    }
+    names.clone()
+}
+
+pub fn upsert_profile(mut cfg: ConfigFile, name: str, profile: Profile) -> ConfigFile {
+    let found = false
+    for p in mut cfg.profiles {
+        if p.name == name {
+            p.profile = profile.clone()
+            found = true
+        }
+    }
+    if !found { cfg.profiles.push(NamedProfile { name: name.clone(), profile: profile.clone() }) }
+    cfg.clone()
+}
+
+pub fn upsert_proxy(mut cfg: ConfigFile, name: str, proxy: SshProxy) -> ConfigFile {
+    let found = false
+    for p in mut cfg.ssh_proxies {
+        if p.name == name {
+            p.proxy = proxy.clone()
+            found = true
+        }
+    }
+    if !found { cfg.ssh_proxies.push(NamedProxy { name: name.clone(), proxy: proxy.clone() }) }
+    cfg.clone()
+}
+
+priv fn parse_bool_text(s: str) -> bool {
+    let lower = std.text.lower(s)
+    lower == "true" || lower == "1" || lower == "yes"
+}
+
+pub fn set_config_value(mut cfg: ConfigFile, key: str, value: str) -> Result<ConfigFile, XError> {
+    let parts = std.text.splitn(key, ".", 3)
+    if parts.len() != 3 {
+        return .Err(new_error(.CfgInvalid, "invalid key format; use profile.<name>.<field> or ssh_proxy.<name>.<field>", [detail_str("key", key)]))
+    }
+    let section = parts[0].clone()
+    let name = parts[1].clone()
+    let field = parts[2].clone()
+    if section == "profile" {
+        let p = find_profile(cfg.profiles.view_of(), name) ?? Profile {}
+        if field == "db" { p.db = value.clone() }
+        else if field == "host" { p.host = value.clone() }
+        else if field == "port" {
+            let n = try { std.text.parse_i64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Err(new_error(.CfgInvalid, "port must be a number", [detail_str("value", value)])) }
+            p.port = n
+        } else if field == "local_port" {
+            let n = try { std.text.parse_i64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Err(new_error(.CfgInvalid, "local_port must be a number", [detail_str("value", value)])) }
+            p.local_port = n
+        } else if field == "user" { p.user = value.clone() }
+        else if field == "password" { p.password = value.clone() }
+        else if field == "database" { p.database = value.clone() }
+        else if field == "dsn" { p.dsn = value.clone() }
+        else if field == "description" { p.description = value.clone() }
+        else if field == "format" { p.format = value.clone() }
+        else if field == "ssh_proxy" { p.ssh_proxy = value.clone() }
+        else if field == "unsafe_allow_write" { p.unsafe_allow_write = parse_bool_text(value) }
+        else if field == "allow_plaintext" { p.allow_plaintext = parse_bool_text(value) }
+        else if field == "query_timeout" {
+            let n = try { std.text.parse_i64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Err(new_error(.CfgInvalid, "query_timeout must be a non-negative integer", [detail_str("value", value)])) }
+            if n < 0 { return .Err(new_error(.CfgInvalid, "query_timeout must be a non-negative integer", [detail_str("value", value)])) }
+            p.query_timeout = n
+        } else if field == "schema_timeout" {
+            let n = try { std.text.parse_i64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Err(new_error(.CfgInvalid, "schema_timeout must be a non-negative integer", [detail_str("value", value)])) }
+            if n < 0 { return .Err(new_error(.CfgInvalid, "schema_timeout must be a non-negative integer", [detail_str("value", value)])) }
+            p.schema_timeout = n
+        } else if field == "max_rows" {
+            let n = try { std.text.parse_i64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Err(new_error(.CfgInvalid, "max_rows must be a non-negative integer", [detail_str("value", value)])) }
+            if n < 0 { return .Err(new_error(.CfgInvalid, "max_rows must be a non-negative integer", [detail_str("value", value)])) }
+            p.max_rows = n
+        } else {
+            let msg = "unknown profile field: "
+            msg.push(field)
+            return .Err(new_error(.CfgInvalid, msg, [detail_str("field", field)]))
+        }
+        return .Ok(upsert_profile(mut cfg, name, p))
+    }
+    if section == "ssh_proxy" {
+        let p = find_proxy(cfg.ssh_proxies.view_of(), name) ?? SshProxy {}
+        if field == "host" { p.host = value.clone() }
+        else if field == "port" {
+            let n = try { std.text.parse_i64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Err(new_error(.CfgInvalid, "port must be a number", [detail_str("value", value)])) }
+            p.port = n
+        } else if field == "user" { p.user = value.clone() }
+        else if field == "identity_file" { p.identity_file = value.clone() }
+        else if field == "passphrase" { p.passphrase = value.clone() }
+        else if field == "known_hosts_file" { p.known_hosts_file = value.clone() }
+        else if field == "skip_host_key" { p.skip_host_key = parse_bool_text(value) }
+        else {
+            let msg = "unknown ssh_proxy field: "
+            msg.push(field)
+            return .Err(new_error(.CfgInvalid, msg, [detail_str("field", field)]))
+        }
+        return .Ok(upsert_proxy(mut cfg, name, p))
+    }
+    .Err(new_error(.CfgInvalid, "unsupported config section; use 'profile' or 'ssh_proxy'", [detail_str("section", section)]))
+}
+
+pub fn parent_dir(path: str) -> str {
+    let last = 0
+    let found = false
+    for i in 0..path.len() {
+        if std.text.byte(path, i) == '/' { last = i; found = true }
+    }
+    if !found { return "" }
+    if last == 0 { return "/" }
+    path[0..last].clone()
+}
+
+pub fn ensure_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path == "" || path == "/" { return true }
+    if path_exists(path) { return true }
+    let parent = parent_dir(path)
+    if parent != "" && parent != path { let _ = ensure_dir(parent) }
+    let made = try { std.sys.Fs.create_dir(path)?; true } catch { std.sys.IoError { .. } => path_exists(path) }
+    made
+}

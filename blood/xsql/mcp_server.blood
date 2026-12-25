@@ -1,0 +1,504 @@
+/// MCP stdio server and tool dispatch for the Blood rewrite.
+namespace xsql
+
+pub struct McpRuntime {
+    pub loaded: LoadedConfig,
+    pub unsafe_allow_write: bool,
+    pub attrs: Vec<Attr>,
+}
+
+priv struct ToolReply {
+    text: str,
+    is_error: bool,
+}
+
+priv fn strip_final_newline(text: str) -> str {
+    if text.ends_with("\n") { return text[0..text.len() - 1].clone() }
+    text.clone()
+}
+
+priv fn mcp_ok(data: Json) -> ToolReply {
+    let text = encode_indent_json(sorted_object([json_field("data", data), json_field("ok", .Bool(true)), json_field("schema_version", .Int(1))]))
+    ToolReply { text: strip_final_newline(text), is_error: false }
+}
+
+priv fn mcp_err(xe: XError) -> ToolReply {
+    let text = encode_indent_json(mcp_error_envelope(xe))
+    ToolReply { text: strip_final_newline(text), is_error: true }
+}
+
+priv fn json_string_field(value: Json, key: str) -> Option<str> {
+    match value {
+        .Object(fields) => {
+            if object_get(fields.view_of(), key) is .Some(v) {
+                if v is .Str(s) { return .Some(s.clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_int_field(value: Json, key: str) -> Option<i64> {
+    match value {
+        .Object(fields) => {
+            if object_get(fields.view_of(), key) is .Some(v) {
+                if v is .Int(n) { return .Some(n) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_bool_field(value: Json, key: str) -> bool {
+    match value {
+        .Object(fields) => {
+            if object_get(fields.view_of(), key) is .Some(v) {
+                if v is .Bool(b) { return b }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn sorted_profile_names(loaded: LoadedConfig) -> Vec<str> {
+    let names: Vec<str> = [p.name.clone() for p in loaded.file.profiles]
+    if names.len() > 1 {
+        for i in 1..names.len() {
+            let j = i
+            while j > 0 {
+                if names[j] < names[j - 1] {
+                    let tmp = names[j].clone()
+                    names[j] = names[j - 1].clone()
+                    names[j - 1] = tmp
+                    j = j - 1
+                } else { break }
+            }
+        }
+    }
+    names
+}
+
+priv fn profile_enum_json(names: [str]) -> str {
+    let out = "["
+    for i in 0..names.len() {
+        if i > 0 { out.push(",") }
+        push_json_string(mut out, names[i])
+    }
+    out.push("]")
+    out
+}
+
+priv fn mcp_catalog(loaded: LoadedConfig) -> Result<mcp.Catalog, str> {
+    let enums = profile_enum_json(sorted_profile_names(loaded).view_of())
+    let query_schema = "{\"type\":\"object\",\"required\":[\"sql\",\"profile\"],\"properties\":{\"sql\":{\"type\":\"string\",\"description\":\"SQL query to execute\"},\"profile\":{\"type\":\"string\",\"description\":\"Profile name to use\",\"enum\":$enums},\"max_rows\":{\"type\":\"integer\",\"description\":\"Maximum rows to return (0 = use defaults; clamped by mcp.max_rows_limit; default 500)\"}}}"
+    let show_schema = "{\"type\":\"object\",\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Profile name\",\"enum\":$enums}}}"
+    let list_schema = "{\"type\":\"object\",\"required\":[\"profile\"],\"properties\":{\"profile\":{\"type\":\"string\",\"description\":\"Profile name to use\",\"enum\":$enums},\"table_pattern\":{\"type\":\"string\",\"description\":\"Table name filter (supports * and ? wildcards)\"},\"include_system\":{\"type\":\"boolean\",\"description\":\"Include system tables\"}}}"
+    let describe_schema = "{\"type\":\"object\",\"required\":[\"profile\",\"table\"],\"properties\":{\"profile\":{\"type\":\"string\",\"description\":\"Profile name to use\",\"enum\":$enums},\"schema\":{\"type\":\"string\",\"description\":\"Schema name (required for PostgreSQL when not public)\"},\"table\":{\"type\":\"string\",\"description\":\"Table name\"}}}"
+    let empty_schema = "{\"type\":\"object\",\"additionalProperties\":false}"
+    let q = try { mcp.Schema.parse(query_schema)? } catch { mcp.Error { message, .. } => return .Err(message) }
+    let s = try { mcp.Schema.parse(show_schema)? } catch { mcp.Error { message, .. } => return .Err(message) }
+    let l = try { mcp.Schema.parse(list_schema)? } catch { mcp.Error { message, .. } => return .Err(message) }
+    let d = try { mcp.Schema.parse(describe_schema)? } catch { mcp.Error { message, .. } => return .Err(message) }
+    let e = try { mcp.Schema.parse(empty_schema)? } catch { mcp.Error { message, .. } => return .Err(message) }
+    let catalog = try {
+        mcp.Catalog.new(tools: [
+            mcp.Tool.new("profile_list", "List all configured profiles", move e),
+            mcp.Tool.new("profile_show", "Show profile details", move s),
+            mcp.Tool.new("query", "Execute SQL query on database", move q),
+            mcp.Tool.new("schema_list_tables", "List database tables (lightweight summary for schema discovery)", l.clone()),
+            mcp.Tool.new("schema_dump", "Dump database schema (tables, columns, indexes, foreign keys); use table_pattern to limit size", l.clone()),
+            mcp.Tool.new("schema_describe_table", "Describe a single table (columns, indexes, foreign keys)", move d),
+        ])?
+    } catch { mcp.Error { message, .. } => return .Err(message) }
+    .Ok(catalog)
+}
+
+priv fn drop_field(value: Json, key: str) -> Json {
+    match value {
+        .Object(fields) => {
+            let out: Vec<JsonField> = []
+            for f in fields {
+                if f.key != key { out.push(f.clone()) }
+            }
+            .Object(out)
+        },
+        _ => value,
+    }
+}
+
+priv fn mcp_profile_list(loaded: LoadedConfig) -> Json {
+    drop_field(profile_list_json(loaded), "config_path")
+}
+
+priv fn resolve_mcp_profile(loaded: LoadedConfig, name: str) -> Result<Profile, XError> {
+    if find_profile(loaded.file.profiles.view_of(), name) is .None {
+        return .Err(new_error(.CfgInvalid, "profile not found", [detail_str("name", name)]))
+    }
+    let profile = find_profile(loaded.file.profiles.view_of(), name) ?? Profile {}
+    if profile.ssh_proxy != "" {
+        if find_proxy(loaded.file.ssh_proxies.view_of(), profile.ssh_proxy) is .None {
+            return .Err(new_error(.CfgInvalid, "ssh_proxy not found", [detail_str("profile", name), detail_str("ssh_proxy", profile.ssh_proxy)]))
+        }
+    }
+    .Ok(apply_default_port(mut profile))
+}
+
+priv fn mcp_profile_show(loaded: LoadedConfig, name: str) -> Result<Json, XError> {
+    let profile = resolve_mcp_profile(loaded, name)?
+    let stored = find_profile(loaded.file.profiles.view_of(), name) ?? Profile {}
+    let fields: Vec<JsonField> = [
+        json_field("name", json_str(name)),
+        json_field("description", json_str(stored.description)),
+        json_field("db", json_str(profile.db)),
+        json_field("host", json_str(profile.host)),
+        json_field("port", .Int(profile.port)),
+        json_field("user", json_str(profile.user)),
+        json_field("database", json_str(profile.database)),
+        json_field("unsafe_allow_write", .Bool(profile.unsafe_allow_write)),
+        json_field("allow_plaintext", .Bool(profile.allow_plaintext)),
+    ]
+    if stored.dsn != "" { fields.push(json_field("dsn", json_str(mask_secret(stored.dsn)))) }
+    if stored.password != "" { fields.push(json_field("password", json_str(mask_secret(stored.password)))) }
+    if profile.ssh_proxy != "" {
+        fields.push(json_field("ssh_proxy", json_str(profile.ssh_proxy)))
+        if find_proxy(loaded.file.ssh_proxies.view_of(), profile.ssh_proxy) is .Some(sp) {
+            fields.push(json_field("ssh_host", json_str(sp.host)))
+            fields.push(json_field("ssh_port", .Int(sp.port)))
+            fields.push(json_field("ssh_user", json_str(sp.user)))
+            if sp.identity_file != "" { fields.push(json_field("ssh_identity_file", json_str(sp.identity_file))) }
+        }
+    }
+    .Ok(sorted_object(fields))
+}
+
+priv fn resolve_mcp_max_rows(profile: Profile, mcp_cfg: McpConfig, arg: Option<i64>) -> Result<(i64, bool, i64, i64), XError> {
+    let arg_set = arg is .Some(_)
+    let arg_value = arg ?? 0
+    if arg_set && arg_value < 0 {
+        return .Err(new_error(.CfgInvalid, "max_rows must be >= 0 for MCP query", [detail_int("max_rows", arg_value)]))
+    }
+    let effective_set = arg_set && arg_value != 0
+    let resolved = 0
+    let requested = 0
+    if effective_set {
+        resolved = arg_value
+        requested = arg_value
+    } else if profile.max_rows > 0 {
+        resolved = profile.max_rows
+    } else if mcp_cfg.max_rows > 0 {
+        resolved = mcp_cfg.max_rows
+    } else {
+        resolved = 500
+    }
+    let ceiling = if mcp_cfg.max_rows_limit > 0 { mcp_cfg.max_rows_limit } else { 10000 }
+    let clamped = false
+    let limit = 0
+    if resolved > ceiling {
+        if requested == 0 { requested = resolved }
+        clamped = true
+        limit = ceiling
+        resolved = ceiling
+    }
+    .Ok((resolved, clamped, requested, limit))
+}
+
+priv fn mcp_query_payload(data: QueryData, clamped: bool, requested: i64, limit: i64, max_response_bytes: i64, reason: str) -> Json {
+    let base = query_json(data)
+    let fields = match base { .Object(fields) => fields, _ => [] }
+    let out: Vec<JsonField> = []
+    for f in fields {
+        if f.key == "truncated_reason" || f.key == "hint" { continue }
+        out.push(f.clone())
+        if f.key == "max_rows" && clamped {
+            out.push(json_field("max_rows_requested", .Int(requested)))
+            out.push(json_field("max_rows_limit", .Int(limit)))
+        }
+    }
+    let has_max_rows = false
+    for f in out { if f.key == "max_rows" { has_max_rows = true } }
+    if !has_max_rows && data.max_rows != 0 {
+        out.push(json_field("max_rows", .Int(data.max_rows)))
+    }
+    if clamped && !data.truncated {
+        // clamped metadata is only attached when present on result; Go sets it regardless of truncation
+        let inserted = false
+        let rebuilt: Vec<JsonField> = []
+        for f in out {
+            rebuilt.push(f.clone())
+            if f.key == "row_count" || (f.key == "rows" && !inserted) {
+                // place after max_rows if present, else after row_count/rows
+            }
+        }
+        let has_max = false
+        for f in out { if f.key == "max_rows" { has_max = true } }
+        if !has_max {
+            out.push(json_field("max_rows_requested", .Int(requested)))
+            out.push(json_field("max_rows_limit", .Int(limit)))
+        }
+    }
+    if data.truncated {
+        let why = if reason == "" { "max_rows" } else { reason.clone() }
+        out.push(json_field("truncated_reason", json_str(why)))
+        if max_response_bytes > 0 && why.contains("max_response_bytes") {
+            out.push(json_field("max_response_bytes", .Int(max_response_bytes)))
+        }
+        out.push(json_field("hint", .Str(build_truncation_hint(why))))
+    }
+    .Object(out)
+}
+
+priv fn payload_size(data: Json) -> i64 {
+    encode_indent_json(success_envelope(data)).len().to_i64()
+}
+
+priv fn trim_mcp_bytes(input: QueryData, max_bytes: i64, effective_max_rows: i64, clamped: bool, requested: i64, limit: i64) -> (QueryData, str, i64) {
+    let data = input.clone()
+    let reason = if data.truncated { "max_rows" } else { "" }
+    if max_bytes <= 0 || data.rows.len() == 0 { return (data, reason, 0) }
+    if effective_max_rows > 0 && data.max_rows == 0 { data.max_rows = effective_max_rows }
+    let current = mcp_query_payload(data.clone(), clamped, requested, limit, 0, reason)
+    if payload_size(current) <= max_bytes { return (data, reason, 0) }
+    let combined = if reason == "" { "max_response_bytes" } else { "max_rows,max_response_bytes" }
+    let low = 0
+    let high = data.rows.len()
+    while low < high {
+        let mid = (low + high + 1) / 2
+        let trial = data.clone()
+        let kept: Vec<Vec<Json>> = []
+        for i in 0..mid { kept.push(trial.rows[i].clone()) }
+        trial.rows = kept
+        trial.truncated = true
+        trial.row_count = mid.to_i64()
+        trial.max_rows = effective_max_rows
+        let payload = mcp_query_payload(trial, clamped, requested, limit, max_bytes, combined)
+        if payload_size(payload) <= max_bytes { low = mid } else { high = mid - 1 }
+    }
+    let kept: Vec<Vec<Json>> = []
+    for i in 0..low { kept.push(data.rows[i].clone()) }
+    data.rows = kept
+    data.truncated = true
+    data.row_count = low.to_i64()
+    data.max_rows = effective_max_rows
+    (data, combined, max_bytes)
+}
+
+priv fn connect_profile(profile: Profile) -> Result<(str, u16), XError> {
+    if profile_db_error(profile) is .Some(xe) { return .Err(xe) }
+    let password = match resolve_secret(profile.password, false, profile.allow_plaintext) {
+        .Ok(p) => p,
+        .Err(xe) => return .Err(xe),
+    }
+    let port = if profile.port < 0 || profile.port > 65535 { 5432u16 } else { profile.port.to_u16() }
+    .Ok((password, port))
+}
+
+pub fn handle_mcp_tool(runtime: McpRuntime, name: str, arguments_raw: str) -> ToolReply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Database } {
+    let args = try { parse_json_text(arguments_raw)? } catch { std.json.Bad { .. } => return mcp_err(new_error(.CfgInvalid, "invalid input", [])) }
+    if name == "profile_list" {
+        return mcp_ok(mcp_profile_list(runtime.loaded))
+    }
+    if name == "profile_show" {
+        let profile_name = json_string_field(args, "name") ?? ""
+        match mcp_profile_show(runtime.loaded, profile_name) {
+            .Ok(data) => return mcp_ok(data),
+            .Err(xe) => return mcp_err(xe),
+        }
+    }
+    if name == "query" {
+        let sql = json_string_field(args, "sql") ?? ""
+        let profile_name = json_string_field(args, "profile") ?? ""
+        if sql == "" { return mcp_err(new_error(.CfgInvalid, "sql is required", [])) }
+        if profile_name == "" { return mcp_err(new_error(.CfgInvalid, "profile is required", [])) }
+        let profile = match resolve_mcp_profile(runtime.loaded, profile_name) {
+            .Ok(p) => p,
+            .Err(xe) => return mcp_err(xe),
+        }
+        let (max_rows, clamped, requested, limit) = match resolve_mcp_max_rows(profile, runtime.loaded.file.mcp, json_int_field(args, "max_rows")) {
+            .Ok(v) => v,
+            .Err(xe) => return mcp_err(xe),
+        }
+        let allow_write = runtime.unsafe_allow_write && profile.unsafe_allow_write
+        if enforce_read_only(sql, allow_write) is .Some(xe) { return mcp_err(xe) }
+        let (password, port) = match connect_profile(profile) {
+            .Ok(v) => v,
+            .Err(xe) => return mcp_err(xe),
+        }
+        let timeout = if profile.query_timeout > 0 { profile.query_timeout } else { 30 }
+        let req = DbRequest {
+            host: profile.host.clone(),
+            port,
+            user: profile.user.clone(),
+            password,
+            database: profile.database.clone(),
+            sql: sql.clone(),
+            read_only: !allow_write,
+            max_rows,
+            timeout_seconds: timeout,
+        }
+        let started = std.time.wall_ns()
+        let result = try { Database.query(req)? } catch {
+            xe => {
+                record_mcp_stats(runtime, "query", profile_name, false, started, xe.code.text(), sql)
+                return mcp_err(xe)
+            }
+        }
+        record_mcp_stats(runtime, "query", profile_name, true, started, "", sql)
+        let max_bytes = if runtime.loaded.file.mcp.max_response_bytes > 0 { runtime.loaded.file.mcp.max_response_bytes } else { 512 * 1024 }
+        let (trimmed, reason, bytes) = trim_mcp_bytes(result.clone(), max_bytes, max_rows, clamped, requested, limit)
+        let mut_result = trimmed
+        if mut_result.max_rows == 0 && max_rows > 0 { mut_result.max_rows = max_rows }
+        return mcp_ok(mcp_query_payload(mut_result, clamped, requested, limit, bytes, reason))
+    }
+    if name == "schema_list_tables" || name == "schema_dump" || name == "schema_describe_table" {
+        let profile_name = json_string_field(args, "profile") ?? ""
+        if profile_name == "" { return mcp_err(new_error(.CfgInvalid, "profile is required", [])) }
+        let table = json_string_field(args, "table") ?? ""
+        if name == "schema_describe_table" && table == "" {
+            return mcp_err(new_error(.CfgInvalid, "table is required", []))
+        }
+        let profile = match resolve_mcp_profile(runtime.loaded, profile_name) {
+            .Ok(p) => p,
+            .Err(xe) => return mcp_err(xe),
+        }
+        let (password, port) = match connect_profile(profile) {
+            .Ok(v) => v,
+            .Err(xe) => return mcp_err(xe),
+        }
+        let pattern = if name == "schema_describe_table" { "" } else { json_string_field(args, "table_pattern") ?? "" }
+        let include_system = if name == "schema_describe_table" { false } else { json_bool_field(args, "include_system") }
+        let timeout = if profile.schema_timeout > 0 { profile.schema_timeout } else { 60 }
+        let req = SchemaRequest {
+            host: profile.host.clone(),
+            port,
+            user: profile.user.clone(),
+            password,
+            database: profile.database.clone(),
+            table_pattern: pattern,
+            include_system,
+            timeout_seconds: timeout,
+        }
+        let started = std.time.wall_ns()
+        let dump = try { Database.schema_dump(req)? } catch {
+            xe => {
+                record_mcp_stats(runtime, name, profile_name, false, started, xe.code.text(), "")
+                return mcp_err(xe)
+            }
+        }
+        record_mcp_stats(runtime, name, profile_name, true, started, "", "")
+        if name == "schema_dump" { return mcp_ok(schema_json(dump)) }
+        if name == "schema_list_tables" {
+            let tables: Vec<Json> = []
+            for t in dump.tables {
+                let fields: Vec<JsonField> = [
+                    json_field("schema", json_str(t.schema)),
+                    json_field("name", json_str(t.name)),
+                ]
+                if t.comment != "" { fields.push(json_field("comment", json_str(t.comment))) }
+                tables.push(.Object(fields))
+            }
+            return mcp_ok(.Object([
+                json_field("database", json_str(dump.database)),
+                json_field("tables", .Array(tables)),
+            ]))
+        }
+        let schema_name = json_string_field(args, "schema") ?? ""
+        let wanted = if std.text.trim(schema_name) == "" { "public" } else { std.text.trim(schema_name) }
+        for t in dump.tables {
+            if t.schema == wanted && t.name == table {
+                let one = SchemaDump { database: dump.database.clone(), tables: [t.clone()] }
+                let encoded = schema_json(one)
+                if encoded is .Object(fields) {
+                    if object_get(fields.view_of(), "tables") is .Some(ts) {
+                        if ts is .Array(items) {
+                            if items.len() > 0 { return mcp_ok(items[0].clone()) }
+                        }
+                    }
+                }
+            }
+        }
+        return mcp_err(new_error(.CfgInvalid, "table not found", [detail_str("schema", wanted), detail_str("name", table), detail_str("reason", "table_not_found")]))
+    }
+    mcp_err(new_error(.CfgInvalid, "unknown tool", [detail_str("name", name)]))
+}
+
+priv fn record_mcp_stats(runtime: McpRuntime, cmd: str, profile: str, ok: bool, started: i64, error_code: str, sql: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let stats = runtime.loaded.file.stats
+    let enabled = stats.enabled
+    let env_enabled = env_or("XSQL_STATS_ENABLED")
+    if env_enabled == "true" || env_enabled == "1" { enabled = true }
+    if env_enabled == "false" || env_enabled == "0" { enabled = false }
+    if !enabled { return }
+    let now = std.time.wall_ns()
+    let path = stats_path(stats.file_path, home_dir(false))
+    let rec = StatsRecord {
+        ts: "",
+        cmd: cmd.clone(),
+        profile: profile.clone(),
+        ok,
+        duration_ms: (now - started) / 1_000_000,
+        error_code: error_code.clone(),
+        sql: if stats.log_sql { sql.clone() } else { "" },
+        attrs: runtime.attrs.clone(),
+    }
+    append_stats(path, rec)
+}
+
+pub fn serve_mcp_stdio(runtime: McpRuntime) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, Database } {
+    let catalog = match mcp_catalog(runtime.loaded) {
+        .Ok(c) => c,
+        .Err(message) => {
+            let _ = try { std.sys.Stdio.write_err_bytes("failed to create MCP server: $message\n")? } catch { std.sys.IoError { .. } => () }
+            return 1
+        },
+    }
+    let session = try { mcp.Session.new(mcp.Session.Config.new("xsql", "dev"), move catalog)? } catch {
+        mcp.Error { message, .. } => {
+            let _ = try { std.sys.Stdio.write_err_bytes("failed to create MCP server: $message\n")? } catch { std.sys.IoError { .. } => () }
+            return 1
+        }
+    }
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        let next = try { runner.next(mut session)? } catch {
+            mcp.stdio.Error { message, .. } => {
+                let _ = try { std.sys.Stdio.write_err_bytes("mcp stdio: $message\n")? } catch { std.sys.IoError { .. } => () }
+                return 1
+            }
+        }
+        if next is .None { break }
+        if next is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let reply = handle_mcp_tool(runtime.clone(), call.name, call.arguments_raw)
+                    let out = if reply.is_error { mcp.Tool.Result.error(reply.text) } else { mcp.Tool.Result.text(reply.text) }
+                    let _ = session.reply_tool(call.id, move out)
+                },
+                _ => (),
+            }
+        }
+    }
+    0
+}
+
+
+priv fn mcp_error_envelope(xe: XError) -> Json {
+    let details: Vec<JsonField> = []
+    for d in xe.details {
+        details.push(json_field(d.key, detail_json(d.value)))
+    }
+    let err_fields: Vec<JsonField> = [
+        json_field("code", .Str(xe.code.text())),
+    ]
+    if details.len() > 0 {
+        err_fields.push(json_field("details", sorted_object(details)))
+    }
+    err_fields.push(json_field("message", .Str(xe.message.clone())))
+    sorted_object([
+        json_field("error", .Object(err_fields)),
+        json_field("ok", .Bool(false)),
+        json_field("schema_version", .Int(1)),
+    ])
+}

@@ -1,0 +1,797 @@
+/// xsql command-line entry.
+namespace xsql
+
+pub struct Cli {
+    pub config: str = "",
+    pub config_set: bool = false,
+    pub profile: str = "",
+    pub profile_set: bool = false,
+    pub format: str = "auto",
+    pub format_set: bool = false,
+    pub attrs: Vec<str> = [],
+    pub command: str = "",
+    pub sub: str = "",
+    pub args: Vec<str> = [],
+    pub unsafe_allow_write: bool = false,
+    pub allow_plaintext: bool = false,
+    pub max_rows: i64 = 0,
+    pub max_rows_set: bool = false,
+    pub query_timeout: i64 = 0,
+    pub query_timeout_set: bool = false,
+    pub schema_timeout: i64 = 0,
+    pub schema_timeout_set: bool = false,
+    pub table_pattern: str = "",
+    pub include_system: bool = false,
+    pub path: str = "",
+    pub stats_profile: str = "",
+    pub stats_json: bool = false,
+    pub stats_limit: i64 = 100,
+    pub mcp_transport: str = "stdio",
+    pub mcp_transport_set: bool = false,
+    pub http_addr: str = "127.0.0.1:8787",
+    pub http_addr_set: bool = false,
+    pub http_auth_token: str = "",
+    pub http_auth_token_set: bool = false,
+    pub help: bool = false,
+    pub error: Option<XError>,
+}
+
+priv fn flag_value(args: [str], mut i: u64, inline: Option<str>) -> (Option<str>, u64) {
+    if inline is .Some(v) { return (.Some(v.clone()), i) }
+    if i + 1 < args.len() {
+        return (.Some(args[i + 1].clone()), i + 1)
+    }
+    (.None, i)
+}
+
+priv fn split_flag(arg: str) -> (str, Option<str>) {
+    if arg.starts_with("--") {
+        let parts = std.text.splitn(arg, "=", 2)
+        if parts.len() == 2 { return (parts[0].clone(), .Some(parts[1].clone())) }
+    }
+    (arg.clone(), .None)
+}
+
+pub fn parse_cli(argv: [str]) -> Cli {
+    let cli = Cli { error: .None }
+    let i = 0
+    let positional: Vec<str> = []
+    while i < argv.len() {
+        let raw = argv[i].clone()
+        let (name, inline) = split_flag(raw)
+        if name == "--help" || name == "-h" {
+            cli.help = true
+            i = i + 1
+            continue
+        }
+        if name == "--config" {
+            let (v, ni) = flag_value(argv, mut i, inline)
+            i = ni
+            cli.config_set = true
+            if v is .Some(s) { cli.config = s } else { cli.error = .Some(new_error(.Internal, "flag needs an argument: --config", [])) }
+            i = i + 1
+            continue
+        }
+        if name == "--profile" || name == "-p" {
+            let (v, ni) = flag_value(argv, mut i, inline)
+            i = ni
+            if cli.command == "stats" {
+                if v is .Some(s) { cli.stats_profile = s }
+            } else {
+                cli.profile_set = true
+                if v is .Some(s) { cli.profile = s }
+            }
+            i = i + 1
+            continue
+        }
+        if name == "--format" || name == "-f" {
+            let (v, ni) = flag_value(argv, mut i, inline)
+            i = ni
+            cli.format_set = true
+            if v is .Some(s) { cli.format = s }
+            i = i + 1
+            continue
+        }
+        if name == "--attr" {
+            let (v, ni) = flag_value(argv, mut i, inline)
+            i = ni
+            if v is .Some(s) { cli.attrs.push(s) }
+            i = i + 1
+            continue
+        }
+        if name == "--unsafe-allow-write" { cli.unsafe_allow_write = true; i = i + 1; continue }
+        if name == "--allow-plaintext" { cli.allow_plaintext = true; i = i + 1; continue }
+        if name == "--ssh-skip-known-hosts-check" { i = i + 1; continue }
+        if name == "--include-system" { cli.include_system = true; i = i + 1; continue }
+        if name == "--json" { cli.stats_json = true; i = i + 1; continue }
+        if name == "--max-rows" {
+            let (v, ni) = flag_value(argv, mut i, inline)
+            i = ni
+            cli.max_rows_set = true
+            if v is .Some(s) {
+                cli.max_rows = try { std.text.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            }
+            i = i + 1
+            continue
+        }
+        if name == "--query-timeout" {
+            let (v, ni) = flag_value(argv, mut i, inline)
+            i = ni
+            cli.query_timeout_set = true
+            if v is .Some(s) { cli.query_timeout = try { std.text.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 } }
+            i = i + 1
+            continue
+        }
+        if name == "--schema-timeout" {
+            let (v, ni) = flag_value(argv, mut i, inline)
+            i = ni
+            cli.schema_timeout_set = true
+            if v is .Some(s) { cli.schema_timeout = try { std.text.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 } }
+            i = i + 1
+            continue
+        }
+        if name == "--table" {
+            let (v, ni) = flag_value(argv, mut i, inline)
+            i = ni
+            if v is .Some(s) { cli.table_pattern = s }
+            i = i + 1
+            continue
+        }
+        if name == "--path" {
+            let (v, ni) = flag_value(argv, mut i, inline)
+            i = ni
+            if v is .Some(s) { cli.path = s }
+            i = i + 1
+            continue
+        }
+        if name == "--limit" {
+            let (v, ni) = flag_value(argv, mut i, inline)
+            i = ni
+            if v is .Some(s) { cli.stats_limit = try { std.text.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 100 } }
+            i = i + 1
+            continue
+        }
+        if name == "--transport" {
+            let (v, ni) = flag_value(argv, mut i, inline)
+            i = ni
+            cli.mcp_transport_set = true
+            if v is .Some(s) { cli.mcp_transport = s }
+            i = i + 1
+            continue
+        }
+        if name == "--http-addr" {
+            let (v, ni) = flag_value(argv, mut i, inline)
+            i = ni
+            cli.http_addr_set = true
+            if v is .Some(s) { cli.http_addr = s }
+            i = i + 1
+            continue
+        }
+        if name == "--http-auth-token" {
+            let (v, ni) = flag_value(argv, mut i, inline)
+            i = ni
+            cli.http_auth_token_set = true
+            if v is .Some(s) { cli.http_auth_token = s }
+            i = i + 1
+            continue
+        }
+        if name.starts_with("-") && name != "-" {
+            let msg = "unknown flag: "
+            msg.push(name)
+            cli.error = .Some(new_error(.Internal, msg, []))
+            i = i + 1
+            continue
+        }
+        positional.push(raw)
+        i = i + 1
+    }
+    if positional.len() > 0 { cli.command = positional[0].clone() }
+    if positional.len() > 1 { cli.sub = positional[1].clone() }
+    for k in 1..positional.len() {
+        if k >= 1 { cli.args.push(positional[k].clone()) }
+    }
+    cli
+}
+
+pub struct Outcome {
+    pub stdout: str,
+    pub stderr: str,
+    pub exit_code: u8,
+}
+
+priv fn fail_out(format: Format, xe: XError) -> Outcome {
+    let rendered = render_error(format, xe)
+    Outcome { stdout: rendered.stdout, stderr: rendered.stderr, exit_code: xe.code.exit_code() }
+}
+
+priv fn ok_out(rendered: Rendered) -> Outcome {
+    Outcome { stdout: rendered.stdout.clone(), stderr: rendered.stderr.clone(), exit_code: 0 }
+}
+
+priv fn choose_format(format_str: str, stdout_tty: bool) -> Result<Format, XError> {
+    if parse_format(format_str) is .Some(f) {
+        return .Ok(resolve_auto(f, stdout_tty))
+    }
+    .Err(new_error(.CfgInvalid, "invalid output format", [detail_str("format", format_str)]))
+}
+
+priv fn error_format(format_str: str, stdout_tty: bool) -> Format {
+    let f = parse_format(format_str) ?? .Auto
+    resolve_auto(f, stdout_tty)
+}
+
+priv fn help_text() -> str {
+    "Usage:\n  xsql [command]\n\nAvailable Commands:\n  config      Manage configuration\n  mcp         MCP (Model Context Protocol) server commands\n  profile     Manage profiles\n  proxy       Start a port forwarding proxy (replaces ssh -L)\n  query       Execute a SQL query (read-only by default)\n  schema      Database schema operations\n  spec        Export tool spec for AI/agents\n  stats       Show usage statistics\n  version     Print version information\n\nFlags:\n      --attr stringArray   Attribute key=value pair (repeatable)\n      --config string      Config file path (YAML); default: ./xsql.yaml or $$HOME/.config/xsql/xsql.yaml\n  -f, --format string      Output format: json|yaml|table|csv|auto (default \"auto\")\n  -h, --help               help for xsql\n  -p, --profile string     Profile name (config: profiles.<name>)\n\nUse \"xsql [command] --help\" for more information about a command.\n"
+}
+
+priv fn resolve_secret(password: str, allow_plaintext: bool, profile_allow: bool) -> Result<str, XError> {
+    if password == "" { return .Ok("") }
+    if password.starts_with("keyring:") {
+        return .Err(new_error(.SecretNotFound, "failed to read secret from keyring", [detail_str("service", "xsql"), detail_str("account", password[8..password.len()].clone())]))
+    }
+    if allow_plaintext || profile_allow { return .Ok(password.clone()) }
+    .Err(new_error(.CfgInvalid, "plaintext secret not allowed; use keyring: reference or enable --allow-plaintext", []))
+}
+
+priv fn resolve_max_rows(profile: Profile, env_max: str, cli_value: i64, cli_set: bool) -> Result<i64, XError> {
+    if cli_set {
+        if cli_value < 0 { return .Err(new_error(.CfgInvalid, "max_rows must be >= 0", [detail_int("max_rows", cli_value)])) }
+        return .Ok(cli_value)
+    }
+    if std.text.trim(env_max) != "" {
+        let parsed = try { std.text.parse_i64(std.text.trim(env_max))? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Err(new_error(.CfgInvalid, "XSQL_MAX_ROWS must be a non-negative integer", [detail_str("value", env_max)])) }
+        if parsed < 0 { return .Err(new_error(.CfgInvalid, "XSQL_MAX_ROWS must be a non-negative integer", [detail_str("value", env_max)])) }
+        return .Ok(parsed)
+    }
+    if profile.max_rows > 0 { return .Ok(profile.max_rows) }
+    .Ok(1000)
+}
+
+priv fn resolve_timeout(profile_value: i64, cli_value: i64, cli_set: bool, fallback: i64) -> i64 {
+    if cli_set && cli_value > 0 { return cli_value }
+    if profile_value > 0 { return profile_value }
+    fallback
+}
+
+priv fn profile_db_error(profile: Profile) -> Option<XError> {
+    if profile.db == "" { return .Some(new_error(.CfgInvalid, "db type is required (mysql|pg)", [])) }
+    if profile.ssh_proxy != "" {
+        return .Some(new_error(.CfgInvalid, "ssh_proxy profiles are not supported in this Blood rewrite phase", [detail_str("ssh_proxy", profile.ssh_proxy)]))
+    }
+    let db = normalize_dialect(profile.db)
+    if db == "mysql" {
+        return .Some(new_error(.DBDriverUnsupported, "unsupported database driver", [detail_str("db", profile.db)]))
+    }
+    if db != "pg" {
+        return .Some(new_error(.DBDriverUnsupported, "unsupported database driver", [detail_str("db", profile.db)]))
+    }
+    .None
+}
+
+pub fn profile_list_json(loaded: LoadedConfig) -> Json {
+    let items: Vec<(str, Profile)> = []
+    for p in loaded.file.profiles {
+        items.push((p.name.clone(), p.profile.clone()))
+    }
+    // sort by name
+    let n = items.len()
+    if n > 1 {
+        for i in 1..n {
+            let j = i
+            while j > 0 {
+                if items[j].0 < items[j - 1].0 {
+                    let tmp = items[j].clone()
+                    items[j] = items[j - 1].clone()
+                    items[j - 1] = tmp
+                    j = j - 1
+                } else { break }
+            }
+        }
+    }
+    let profiles: Vec<Json> = []
+    for item in items {
+        let mode = if item.1.unsafe_allow_write { "read-write" } else { "read-only" }
+        let fields: Vec<JsonField> = [json_field("name", json_str(item.0))]
+        if item.1.description != "" { fields.push(json_field("description", json_str(item.1.description))) }
+        fields.push(json_field("db", json_str(item.1.db)))
+        fields.push(json_field("mode", .Str(mode)))
+        profiles.push(.Object(fields))
+    }
+    sorted_object([
+        json_field("config_path", json_str(loaded.path)),
+        json_field("profiles", .Array(profiles)),
+    ])
+}
+
+pub fn profile_show_json(loaded: LoadedConfig, name: str) -> Result<Json, XError> {
+    if find_profile(loaded.file.profiles.view_of(), name) is .None {
+        return .Err(new_error(.CfgInvalid, "profile not found", [detail_str("name", name)]))
+    }
+    let profile = find_profile(loaded.file.profiles.view_of(), name) ?? Profile {}
+    let profile = apply_default_port(mut profile)
+    let fields: Vec<JsonField> = [
+        json_field("config_path", json_str(loaded.path)),
+        json_field("name", json_str(name)),
+        json_field("description", json_str(profile.description)),
+        json_field("db", json_str(profile.db)),
+        json_field("host", json_str(profile.host)),
+        json_field("port", .Int(profile.port)),
+        json_field("user", json_str(profile.user)),
+        json_field("database", json_str(profile.database)),
+        json_field("unsafe_allow_write", .Bool(profile.unsafe_allow_write)),
+        json_field("allow_plaintext", .Bool(profile.allow_plaintext)),
+    ]
+    if profile.dsn != "" { fields.push(json_field("dsn", .Str("***"))) }
+    if profile.password != "" { fields.push(json_field("password", json_str(mask_secret(profile.password)))) }
+    if profile.ssh_proxy != "" {
+        fields.push(json_field("ssh_proxy", json_str(profile.ssh_proxy)))
+        if find_proxy(loaded.file.ssh_proxies.view_of(), profile.ssh_proxy) is .Some(sp) {
+            fields.push(json_field("ssh_host", json_str(sp.host)))
+            fields.push(json_field("ssh_port", .Int(sp.port)))
+            fields.push(json_field("ssh_user", json_str(sp.user)))
+            if sp.identity_file != "" { fields.push(json_field("ssh_identity_file", json_str(sp.identity_file))) }
+        }
+    }
+    .Ok(sorted_object(fields))
+}
+
+pub fn run_cli(argv: [str], stdout_tty: bool) -> Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Database } {
+    let cli = parse_cli(argv)
+    let fmt_for_error = error_format(cli.format, stdout_tty)
+    if cli.error is .Some(xe) { return fail_out(fmt_for_error, xe) }
+    if cli.help || cli.command == "" || cli.command == "help" {
+        return Outcome { stdout: help_text(), stderr: "", exit_code: 0 }
+    }
+
+    let work = work_dir()
+    let home = home_dir(true)
+    let resolved = resolve_config(cli.config, cli.profile, cli.profile_set, cli.format, cli.format_set, env_or("XSQL_PROFILE"), env_or("XSQL_FORMAT"), work, home)
+    let format_name = resolved.format.clone()
+    let err_fmt = error_format(format_name, stdout_tty)
+    if cli.config_set && cli.config == "" {
+        return fail_out(err_fmt, new_error(.CfgInvalid, "config path is empty", []))
+    }
+    if resolved.error is .Some(xe) {
+        // format errors are reported after resolution; if resolution failed, use requested format
+        return fail_out(err_fmt, xe)
+    }
+    let attrs = parse_attrs(cli.attrs.view_of(), env_or("XSQL_ATTR"))
+    if validate_attrs(attrs.view_of()) is .Some(xe) { return fail_out(err_fmt, xe) }
+
+    let format = match choose_format(format_name, stdout_tty) {
+        .Ok(f) => f,
+        .Err(xe) => return fail_out(err_fmt, xe),
+    }
+
+    if cli.command == "version" {
+        let data: Json = .Object([
+            json_field("version", .Str("dev")),
+            json_field("commit", .Str("none")),
+            json_field("date", .Str("unknown")),
+        ])
+        return ok_out(render_success(format, data, .IndentedJson))
+    }
+    if cli.command == "spec" {
+        if format is .Json {
+            return Outcome { stdout: baseline_spec_json(), stderr: "", exit_code: 0 }
+        }
+        let parsed = try { parse_json_text(baseline_spec_json())? } catch { std.json.Bad { .. } => return fail_out(format, new_error(.Internal, "failed to parse spec", [])) }
+        let data = if parsed is .Object(fields) { object_get(fields.view_of(), "data") ?? parsed.clone() } else { parsed }
+        let rendered = render_success(format, data, .IndentedJson)
+        if format is .Table {
+            let text = rendered.stdout
+            text = replace_all(text, "<", "\\u003c")
+            text = replace_all(text, ">", "\\u003e")
+            text = replace_all(text, "&", "\\u0026")
+            return Outcome { stdout: text, stderr: rendered.stderr, exit_code: 0 }
+        }
+        return ok_out(rendered)
+    }
+    if cli.command == "profile" {
+        let loaded = load_config(cli.config, cwd_or(work), home_dir(false))
+        if loaded.error is .Some(xe) { return fail_out(err_fmt, xe) }
+        if cli.sub == "list" || cli.sub == "" {
+            if cli.sub == "" {
+                return Outcome { stdout: "Manage profiles\n", stderr: "", exit_code: 0 }
+            }
+            let data = profile_list_json(loaded)
+            if format is .Yaml { data = profile_list_yaml_data(loaded) }
+            return ok_out(render_success(format, data, .ProfileList))
+        }
+        if cli.sub == "show" {
+            if cli.args.len() < 2 {
+                return fail_out(err_fmt, new_error(.Internal, "accepts 1 arg(s), received 0", []))
+            }
+            match profile_show_json(loaded, cli.args[1]) {
+                .Ok(data) => return ok_out(render_success(format, data, .Generic)),
+                .Err(xe) => return fail_out(err_fmt, xe),
+            }
+        }
+        let msg = "unknown command \""
+        msg.push(cli.sub)
+        msg.push("\" for \"xsql profile\"")
+        return fail_out(err_fmt, new_error(.Internal, msg, []))
+    }
+    if cli.command == "config" {
+        if cli.sub == "init" {
+            let path = cli.path.clone()
+            if path == "" {
+                let home2 = home_dir(false)
+                path = default_home_config(home2)
+            }
+            if path_exists(path) {
+                return fail_out(err_fmt, new_error(.CfgInvalid, "config file already exists", [detail_str("path", path)]))
+            }
+            let dir = parent_dir(path)
+            if dir != "" { let _ = ensure_dir(dir) }
+            let wrote = try { std.sys.write_text(path, CONFIG_TEMPLATE)? ; true } catch { std.sys.IoError { .. } => false }
+            if !wrote {
+                return fail_out(err_fmt, new_error(.Internal, "failed to write config file", [detail_str("path", path)]))
+            }
+            return ok_out(render_success(format, sorted_object([json_field("config_path", json_str(path))]), .Generic))
+        }
+        if cli.sub == "set" {
+            if cli.args.len() < 3 {
+                let got = if cli.args.len() > 1 { cli.args.len() - 1 } else { 0 }
+                let msg = "accepts 2 arg(s), received $got"
+                return fail_out(err_fmt, new_error(.Internal, msg, []))
+            }
+            let cfg_path = cli.config.clone()
+            if cfg_path == "" {
+                let cwd = cwd_plain()
+                let home2 = home_dir(false)
+                let local = join_path(cwd, "xsql.yaml")
+                if path_exists(local) { cfg_path = local }
+                else {
+                    let hp = default_home_config(home2)
+                    if path_exists(hp) { cfg_path = hp } else { cfg_path = hp }
+                }
+            }
+            if cfg_path == "" {
+                return fail_out(err_fmt, new_error(.CfgNotFound, "no config file found; run 'xsql config init' first", []))
+            }
+            let loaded = load_config(cfg_path, "", "")
+            let file = if loaded.error is .Some(_) { empty_config() } else { loaded.file.clone() }
+            if loaded.error is .Some(xe) {
+                if !(xe.code is .CfgNotFound) { return fail_out(err_fmt, xe) }
+            }
+            match set_config_value(mut file, cli.args[1], cli.args[2]) {
+                .Err(xe) => return fail_out(err_fmt, xe),
+                .Ok(updated) => {
+                    let dir = parent_dir(cfg_path)
+                    if dir != "" { let _ = ensure_dir(dir) }
+                    let wrote = try { std.sys.write_text(cfg_path, emit_config(updated))? ; true } catch { std.sys.IoError { .. } => false }
+                    if !wrote { return fail_out(err_fmt, new_error(.Internal, "failed to write config file", [detail_str("path", cfg_path)])) }
+                    let data = sorted_object([
+                        json_field("config_path", json_str(cfg_path)),
+                        json_field("key", json_str(cli.args[1])),
+                        json_field("value", json_str(cli.args[2])),
+                    ])
+                    return ok_out(render_success(format, data, .Generic))
+                },
+            }
+        }
+        return Outcome { stdout: "Manage configuration\n", stderr: "", exit_code: 0 }
+    }
+    if cli.command == "query" {
+        if cli.args.len() < 1 {
+            return fail_out(err_fmt, new_error(.Internal, "accepts 1 arg(s), received 0", []))
+        }
+        let sql = cli.args[0].clone()
+        if profile_db_error(resolved.profile) is .Some(xe) { return fail_out(err_fmt, xe) }
+        let allow_write = cli.unsafe_allow_write && resolved.profile.unsafe_allow_write
+        if enforce_read_only(sql, allow_write) is .Some(xe) { return fail_out(err_fmt, xe) }
+        let password = match resolve_secret(resolved.profile.password, cli.allow_plaintext, resolved.profile.allow_plaintext) {
+            .Ok(p) => p,
+            .Err(xe) => return fail_out(err_fmt, xe),
+        }
+        let max_rows = match resolve_max_rows(resolved.profile, env_or("XSQL_MAX_ROWS"), cli.max_rows, cli.max_rows_set) {
+            .Ok(n) => n,
+            .Err(xe) => return fail_out(err_fmt, xe),
+        }
+        let timeout = resolve_timeout(resolved.profile.query_timeout, cli.query_timeout, cli.query_timeout_set, 30)
+        let port = if resolved.profile.port < 0 || resolved.profile.port > 65535 { 5432u16 } else { resolved.profile.port.to_u16() }
+        let req = DbRequest {
+            host: resolved.profile.host.clone(),
+            port,
+            user: resolved.profile.user.clone(),
+            password,
+            database: resolved.profile.database.clone(),
+            sql: sql.clone(),
+            read_only: !allow_write,
+            max_rows,
+            timeout_seconds: timeout,
+        }
+        let started = std.time.wall_ns()
+        let result = try { Database.query(req)? } catch {
+            xe => {
+                record_if_enabled(resolved.file.stats, "query", resolved.profile_name, false, started, xe.code.text(), sql, attrs)
+                return fail_out(err_fmt, xe)
+            }
+        }
+        record_if_enabled(resolved.file.stats, "query", resolved.profile_name, true, started, "", sql, attrs)
+        return ok_out(render_query(format, result))
+    }
+    if cli.command == "schema" {
+        if cli.sub == "" {
+            return Outcome { stdout: "Database schema operations\n", stderr: "", exit_code: 0 }
+        }
+        if cli.sub != "dump" {
+            let msg = "unknown command \""
+            msg.push(cli.sub)
+            msg.push("\" for \"xsql schema\"")
+            return fail_out(err_fmt, new_error(.Internal, msg, []))
+        }
+        if profile_db_error(resolved.profile) is .Some(xe) { return fail_out(err_fmt, xe) }
+        let password = match resolve_secret(resolved.profile.password, cli.allow_plaintext, resolved.profile.allow_plaintext) {
+            .Ok(p) => p,
+            .Err(xe) => return fail_out(err_fmt, xe),
+        }
+        let timeout = resolve_timeout(resolved.profile.schema_timeout, cli.schema_timeout, cli.schema_timeout_set, 60)
+        let port = if resolved.profile.port < 0 || resolved.profile.port > 65535 { 5432u16 } else { resolved.profile.port.to_u16() }
+        let req = SchemaRequest {
+            host: resolved.profile.host.clone(),
+            port,
+            user: resolved.profile.user.clone(),
+            password,
+            database: resolved.profile.database.clone(),
+            table_pattern: cli.table_pattern.clone(),
+            include_system: cli.include_system,
+            timeout_seconds: timeout,
+        }
+        let dump = try { Database.schema_dump(req)? } catch { xe => return fail_out(err_fmt, xe) }
+        return ok_out(render_success(format, schema_json(dump), .Schema))
+    }
+    if cli.command == "stats" {
+        return run_stats(cli, resolved, format, err_fmt, home_dir(false))
+    }
+    if cli.command == "mcp" {
+        if cli.sub == "server" {
+            return Outcome { stdout: "", stderr: "", exit_code: 0 }
+        }
+        return Outcome { stdout: "MCP (Model Context Protocol) server commands\n", stderr: "", exit_code: 0 }
+    }
+    if cli.command == "proxy" || cli.command == "web" || cli.command == "serve" {
+        return fail_out(err_fmt, new_error(.CfgInvalid, "this command is deferred in the Blood rewrite", []))
+    }
+    let msg = "unknown command \""
+    msg.push(cli.command)
+    msg.push("\" for \"xsql\"")
+    fail_out(err_fmt, new_error(.Internal, msg, []))
+}
+
+priv fn req_sql_placeholder() -> str { "" }
+
+priv fn cwd_plain() -> str needs { std.sys.Env } {
+    env_or("PWD")
+}
+
+priv fn cwd_or(fallback: str) -> str needs { std.sys.Env } {
+    let cwd = env_or("PWD")
+    if cwd == "" { return fallback.clone() }
+    cwd
+}
+
+priv fn stats_timestamp(now: i64) -> str needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: now }
+    let local = try { std.time.local(ts)? } catch { std.sys.IoError { .. } => std.time.at_offset(ts, 0) }
+    let offset = try { std.sys.Clock.zone_offset(ts)? } catch { std.sys.IoError { .. } => 0 }
+    let text = std.time.format_civil(local, "%Y-%m-%dT%H:%M:%S.%N")
+    let sign = if offset < 0 { "-" } else { "+" }
+    let abs = if offset < 0 { -offset } else { offset }
+    let hours = abs / 3600
+    let mins = (abs % 3600) / 60
+    let hh = if hours < 10 { "0$hours" } else { "$hours" }
+    let mm = if mins < 10 { "0$mins" } else { "$mins" }
+    text.push(sign)
+    text.push(hh)
+    text.push(":")
+    text.push(mm)
+    text
+}
+
+priv fn record_if_enabled(stats: StatsConfig, cmd: str, profile: str, ok: bool, started: i64, error_code: str, sql: str, attrs: Vec<Attr>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let enabled = stats.enabled
+    let env_enabled = env_or("XSQL_STATS_ENABLED")
+    if env_enabled == "true" || env_enabled == "1" { enabled = true }
+    if env_enabled == "false" || env_enabled == "0" { enabled = false }
+    if !enabled { return }
+    let now = std.time.wall_ns()
+    let duration = (now - started) / 1_000_000
+    let path = stats_path(stats.file_path, home_dir(false))
+    let rec = StatsRecord {
+        ts: stats_timestamp(now),
+        cmd: cmd.clone(),
+        profile: profile.clone(),
+        ok,
+        duration_ms: duration,
+        error_code: error_code.clone(),
+        sql: if stats.log_sql { sql.clone() } else { "" },
+        attrs: attrs.clone(),
+    }
+    append_stats(path, rec)
+}
+
+priv fn run_stats(cli: Cli, resolved: Resolved, format: Format, err_fmt: Format, home: str) -> Outcome needs { std.sys.Fs, std.sys.Env } {
+    let stats_format = if cli.stats_json { Format.Json } else if resolved.format != "" && resolved.format != "auto" { format } else { Format.Table }
+    let path = stats_path(resolved.file.stats.file_path, home)
+    if cli.sub == "reset" {
+        reset_stats(path)
+        if cli.stats_json || (resolved.format != "" && resolved.format != "auto") {
+            let rendered = render_success(stats_format, sorted_object([json_field("reset", .Bool(true))]), .Generic)
+            return Outcome { stdout: rendered.stdout, stderr: "Statistics have been reset.\n", exit_code: 0 }
+        }
+        return Outcome { stdout: "", stderr: "Statistics have been reset.\n", exit_code: 0 }
+    }
+    let records = load_stats(path)
+    if cli.sub == "log" {
+        let filtered: Vec<StatsRecord> = []
+        for r in records {
+            if cli.stats_profile != "" && r.profile != cli.stats_profile { continue }
+            filtered.push(r.clone())
+        }
+        let start = 0
+        if filtered.len().to_i64() > cli.stats_limit && cli.stats_limit >= 0 {
+            start = filtered.len() - cli.stats_limit.to_u64()
+        }
+        let shown: Vec<Json> = []
+        for i in start..filtered.len() { shown.push(record_json(filtered[i].clone())) }
+        let data: Json = .Object([
+            json_field("records", .Array(shown)),
+            json_field("total", .Int(records.len().to_i64())),
+        ])
+        let kind = if stats_format is .Table { TableKind.IndentedJson } else { TableKind.Generic }
+        return ok_out(render_success(stats_format, data, kind))
+    }
+    let agg = aggregate_stats(records.view_of(), cli.stats_profile)
+    let data = agg_json(agg.view_of())
+    let kind = if stats_format is .Table && agg.len() == 0 { TableKind.IndentedJson } else { TableKind.Generic }
+    ok_out(render_success(stats_format, data, kind))
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    provide { Database.Live } {
+        let argv = std.os.args()
+        let cli = parse_cli(argv.view_of())
+        if cli.command == "mcp" && cli.sub == "server" && !cli.help {
+            return run_mcp_server(cli)
+        }
+        let outcome = run_cli(argv.view_of(), false)
+        if outcome.stdout != "" {
+            let _ = try { std.sys.Stdio.write_out(outcome.stdout)? } catch { std.sys.IoError { .. } => () }
+        }
+        if outcome.stderr != "" {
+            let _ = try { std.sys.Stdio.write_err_bytes(outcome.stderr)? } catch { std.sys.IoError { .. } => () }
+        }
+        outcome.exit_code
+    }
+}
+
+priv fn profile_list_yaml_data(loaded: LoadedConfig) -> Json {
+    let base = profile_list_json(loaded)
+    if !(base is .Object(_)) { return base }
+    let fields = match base { .Object(fields) => fields, _ => return base }
+    let out: Vec<JsonField> = []
+    for f in fields {
+        if f.key == "profiles" {
+            if f.value is .Array(items) {
+                let profiles: Vec<Json> = []
+                for item in items {
+                    if item is .Object(p) {
+                        let pf: Vec<JsonField> = []
+                        let has_desc = false
+                        for q in p {
+                            if q.key == "description" { has_desc = true }
+                            pf.push(q.clone())
+                        }
+                        if !has_desc {
+                            // insert description after name
+                            let rebuilt: Vec<JsonField> = []
+                            for q in pf {
+                                rebuilt.push(q.clone())
+                                if q.key == "name" { rebuilt.push(json_field("description", .Str(""))) }
+                            }
+                            profiles.push(.Object(rebuilt))
+                        } else {
+                            profiles.push(.Object(pf))
+                        }
+                    }
+                }
+                out.push(json_field("profiles", .Array(profiles)))
+            } else {
+                out.push(f.clone())
+            }
+        } else {
+            out.push(f.clone())
+        }
+    }
+    .Object(out)
+}
+
+priv fn replace_all(s: str, from: str, to: str) -> str {
+    let parts = std.text.split(s, from)
+    std.text.join(parts, to)
+}
+
+priv fn first_non_empty(values: [str]) -> str {
+    for v in values {
+        if v != "" { return v.clone() }
+    }
+    ""
+}
+
+priv fn run_mcp_server(cli: Cli) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, Database } {
+    let work = work_dir()
+    let home = home_dir(true)
+    let loaded = load_config(cli.config, cwd_or(work), home)
+    if loaded.error is .Some(xe) {
+        let rendered = render_error(.Json, xe)
+        let _ = try { std.sys.Stdio.write_out(rendered.stdout)? } catch { std.sys.IoError { .. } => () }
+        return xe.code.exit_code()
+    }
+    let transport = first_non_empty([
+        if cli.mcp_transport_set { cli.mcp_transport.clone() } else { "" },
+        env_or("XSQL_MCP_TRANSPORT"),
+        loaded.file.mcp.transport.clone(),
+    ])
+    if transport == "" { transport = "stdio" }
+    if transport != "stdio" && transport != "streamable_http" {
+        let xe = new_error(.CfgInvalid, "invalid mcp transport", [detail_str("transport", transport)])
+        let rendered = render_error(.Json, xe)
+        let _ = try { std.sys.Stdio.write_out(rendered.stdout)? } catch { std.sys.IoError { .. } => () }
+        return xe.code.exit_code()
+    }
+    let unsafe_allow_write = false
+    if cli.unsafe_allow_write {
+        unsafe_allow_write = true
+    } else {
+        let env_val = env_or("XSQL_MCP_UNSAFE_ALLOW_WRITE")
+        if env_val != "" {
+            if env_val == "true" || env_val == "1" || env_val == "TRUE" { unsafe_allow_write = true }
+            else if env_val == "false" || env_val == "0" || env_val == "FALSE" { unsafe_allow_write = false }
+            else {
+                let xe = new_error(.CfgInvalid, "invalid XSQL_MCP_UNSAFE_ALLOW_WRITE", [detail_str("value", env_val)])
+                let rendered = render_error(.Json, xe)
+                let _ = try { std.sys.Stdio.write_out(rendered.stdout)? } catch { std.sys.IoError { .. } => () }
+                return xe.code.exit_code()
+            }
+        }
+    }
+    let attrs = parse_attrs(cli.attrs.view_of(), env_or("XSQL_ATTR"))
+    if validate_attrs(attrs.view_of()) is .Some(xe) {
+        let rendered = render_error(.Json, xe)
+        let _ = try { std.sys.Stdio.write_out(rendered.stdout)? } catch { std.sys.IoError { .. } => () }
+        return xe.code.exit_code()
+    }
+    let runtime = McpRuntime { loaded, unsafe_allow_write, attrs }
+    if transport == "stdio" {
+        return serve_mcp_stdio(runtime)
+    }
+    let addr = first_non_empty([
+        if cli.http_addr_set { cli.http_addr.clone() } else { "" },
+        env_or("XSQL_MCP_HTTP_ADDR"),
+        runtime.loaded.file.mcp.http.addr.clone(),
+    ])
+    if addr == "" { addr = "127.0.0.1:8787" }
+    let token = first_non_empty([
+        if cli.http_auth_token_set { cli.http_auth_token.clone() } else { "" },
+        env_or("XSQL_MCP_HTTP_AUTH_TOKEN"),
+    ])
+    if token == "" && runtime.loaded.file.mcp.http.auth_token != "" {
+        match resolve_secret(runtime.loaded.file.mcp.http.auth_token, false, runtime.loaded.file.mcp.http.allow_plaintext_token) {
+            .Ok(v) => token = v,
+            .Err(xe) => {
+                let rendered = render_error(.Json, xe)
+                let _ = try { std.sys.Stdio.write_out(rendered.stdout)? } catch { std.sys.IoError { .. } => () }
+                return xe.code.exit_code()
+            },
+        }
+    }
+    if token == "" {
+        let xe = new_error(.CfgInvalid, "streamable http transport requires auth token", [])
+        let rendered = render_error(.Json, xe)
+        let _ = try { std.sys.Stdio.write_out(rendered.stdout)? } catch { std.sys.IoError { .. } => () }
+        return xe.code.exit_code()
+    }
+    serve_mcp_http(runtime, addr, token)
+}

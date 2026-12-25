@@ -1,0 +1,212 @@
+/// Ordered JSON values used for the CLI output contract.
+namespace xsql
+
+pub enum Json {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(str),
+    Array(Vec<Json>),
+    Object(Vec<JsonField>),
+}
+
+pub struct JsonField {
+    pub key: str,
+    pub value: Json,
+}
+
+pub fn json_field(key: str, value: Json) -> JsonField {
+    JsonField { key: key.clone(), value: value.clone() }
+}
+
+pub fn json_str(s: str) -> Json { .Str(s.clone()) }
+
+pub fn object_get(fields: [JsonField], key: str) -> Option<Json> {
+    for f in fields {
+        if f.key == key { return .Some(f.value.clone()) }
+    }
+    .None
+}
+
+priv fn less_str(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ca = std.text.byte(a, i)
+        let cb = std.text.byte(b, i)
+        if ca < cb { return true }
+        if ca > cb { return false }
+    }
+    a.len() < b.len()
+}
+
+/// Sort object keys the way encoding/json and yaml.v3 sort map keys.
+pub fn sort_object_keys(mut fields: Vec<JsonField>) -> Vec<JsonField> {
+    let n = fields.len()
+    if n < 2 { return fields.clone() }
+    for i in 1..n {
+        let j = i
+        while j > 0 {
+            if less_str(fields[j].key, fields[j - 1].key) {
+                let tmp = fields[j].clone()
+                fields[j] = fields[j - 1].clone()
+                fields[j - 1] = tmp
+                j = j - 1
+            } else {
+                break
+            }
+        }
+    }
+    fields.clone()
+}
+
+pub fn sorted_object(fields: Vec<JsonField>) -> Json {
+    .Object(sort_object_keys(mut fields.clone()))
+}
+
+priv fn push_hex4(mut out: str, b: u8) {
+    out.push("\\u00")
+    let hi = b / 16
+    let lo = b % 16
+    out.push(hex_digit(hi))
+    out.push(hex_digit(lo))
+}
+
+priv fn hex_digit(n: u8) -> str {
+    match n {
+        0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4",
+        5 => "5", 6 => "6", 7 => "7", 8 => "8", 9 => "9",
+        10 => "a", 11 => "b", 12 => "c", 13 => "d", 14 => "e", _ => "f",
+    }
+}
+
+pub fn push_json_string(mut out: str, s: str) {
+    out.push("\"")
+    let i = 0
+    let n = s.len()
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b == '"' {
+            out.push("\\\"")
+            i = i + 1
+        } else if b == '\\' {
+            out.push("\\\\")
+            i = i + 1
+        } else if b == 8 {
+            out.push("\\b")
+            i = i + 1
+        } else if b == 12 {
+            out.push("\\f")
+            i = i + 1
+        } else if b == 10 {
+            out.push("\\n")
+            i = i + 1
+        } else if b == 13 {
+            out.push("\\r")
+            i = i + 1
+        } else if b == 9 {
+            out.push("\\t")
+            i = i + 1
+        } else if b < 32 {
+            push_hex4(mut out, b)
+            i = i + 1
+        } else {
+            // copy one UTF-8 sequence
+            let width = utf8_width(b)
+            let end = if i + width > n { n } else { i + width }
+            out.push(s[i..end])
+            i = end
+        }
+    }
+    out.push("\"")
+}
+
+priv fn utf8_width(b: u8) -> u64 {
+    if b < 128 { return 1 }
+    if b < 224 { return 2 }
+    if b < 240 { return 3 }
+    4
+}
+
+priv fn push_float(mut out: str, v: f64) {
+    out.push(std.text.show(v))
+}
+
+pub fn push_json(mut out: str, value: Json) {
+    match value {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(n) => out.push("$n"),
+        .Float(v) => push_float(mut out, v),
+        .Str(s) => push_json_string(mut out, s),
+        .Array(items) => {
+            out.push("[")
+            let first = true
+            for item in items {
+                if !first { out.push(",") }
+                first = false
+                push_json(mut out, item)
+            }
+            out.push("]")
+        },
+        .Object(fields) => {
+            out.push("{")
+            let first = true
+            for f in fields {
+                if !first { out.push(",") }
+                first = false
+                push_json_string(mut out, f.key)
+                out.push(":")
+                push_json(mut out, f.value)
+            }
+            out.push("}")
+        },
+    }
+}
+
+pub fn encode_json(value: Json) -> str {
+    let out = ""
+    push_json(mut out, value)
+    out
+}
+
+pub fn encode_json_line(value: Json) -> str {
+    let out = encode_json(value)
+    out.push("\n")
+    out
+}
+
+pub fn success_envelope(data: Json) -> Json {
+    .Object([
+        json_field("ok", .Bool(true)),
+        json_field("schema_version", .Int(1)),
+        json_field("data", data),
+    ])
+}
+
+pub fn detail_json(d: Detail) -> Json {
+    match d {
+        .Str(s) => .Str(s.clone()),
+        .Bool(b) => .Bool(b),
+        .Int(n) => .Int(n),
+    }
+}
+
+pub fn error_envelope(xe: XError) -> Json {
+    let details: Vec<JsonField> = []
+    for d in xe.details {
+        details.push(json_field(d.key, detail_json(d.value)))
+    }
+    let err_fields: Vec<JsonField> = [
+        json_field("code", .Str(xe.code.text())),
+        json_field("message", .Str(xe.message.clone())),
+    ]
+    if details.len() > 0 {
+        err_fields.push(json_field("details", sorted_object(details)))
+    }
+    .Object([
+        json_field("ok", .Bool(false)),
+        json_field("schema_version", .Int(1)),
+        json_field("error", .Object(err_fields)),
+    ])
+}

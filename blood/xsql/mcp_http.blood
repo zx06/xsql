@@ -1,0 +1,200 @@
+/// Streamable HTTP transport for the MCP server.
+namespace xsql
+
+priv struct HttpSession {
+    id: str,
+    session: mcp.Session,
+}
+
+priv struct HttpRequest {
+    method: str,
+    path: str,
+    headers: Vec<(str, str)>,
+    body: str,
+}
+
+priv fn header_get(headers: [(str, str)], name: str) -> str {
+    let want = std.text.lower(name)
+    for h in headers {
+        if std.text.lower(h.0) == want { return h.1.clone() }
+    }
+    ""
+}
+
+priv fn http_bytes_text(b: std.bytes.Bytes) -> str {
+    std.bytes.to_str(b.view_of()) ?? ""
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 8192)? } catch { std.sys.IoError { .. } => return .None }
+        if n == 0 { break }
+        let text = http_bytes_text(buf.clone())
+        if text.contains("\r\n\r\n") { break }
+        if buf.len() > 1_000_000 { break }
+    }
+    let text = http_bytes_text(buf.clone())
+    if !text.contains("\r\n\r\n") { return .None }
+    let parts = std.text.splitn(text, "\r\n\r\n", 2)
+    let head = parts[0].clone()
+    let mut_body = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let lines = std.text.split(head, "\r\n")
+    if lines.len() == 0 { return .None }
+    let req_line = std.text.split(lines[0], " ")
+    if req_line.len() < 2 { return .None }
+    let headers: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let kv = std.text.splitn(line, ":", 2)
+        if kv.len() == 2 {
+            headers.push((std.text.trim(kv[0]), std.text.trim(kv[1])))
+        }
+    }
+    let length_text = header_get(headers.view_of(), "content-length")
+    let length = if length_text == "" { 0 } else { try { std.text.parse_i64(length_text)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 } }
+    while mut_body.len().to_i64() < length {
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 8192)? } catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+        let all = http_bytes_text(buf.clone())
+        let again = std.text.splitn(all, "\r\n\r\n", 2)
+        mut_body = if again.len() > 1 { again[1].clone() } else { "" }
+    }
+    .Some(HttpRequest { method: req_line[0].clone(), path: req_line[1].clone(), headers, body: mut_body })
+}
+
+priv fn http_response(status: str, content_type: str, extra: str, body: str) -> str {
+    let out = "HTTP/1.1 $status\r\n"
+    if content_type != "" {
+        out.push("Content-Type: $content_type\r\n")
+    }
+    out.push(extra)
+    out.push("Content-Length: ${body.len()}\r\n")
+    out.push("Connection: close\r\n\r\n")
+    out.push(body)
+    out
+}
+
+priv fn constant_time_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u64 = 0
+    for i in 0..a.len() {
+        if std.text.byte(a, i) != std.text.byte(b, i) { diff = diff + 1 }
+    }
+    diff == 0
+}
+
+priv fn new_session(runtime: McpRuntime) -> Result<mcp.Session, str> {
+    let catalog = mcp_catalog(runtime.loaded)?
+    try { .Ok(mcp.Session.new(mcp.Session.Config.new("xsql", "dev"), move catalog)?) } catch {
+        mcp.Error { message, .. } => .Err(message),
+    }
+}
+
+priv fn outbound_text(mut session: mcp.Session) -> str {
+    let frames = session.take_outbound()
+    let out = ""
+    for f in frames {
+        out.push(http_bytes_text(f.bytes))
+    }
+    out
+}
+
+priv fn dispatch_http_body(runtime: McpRuntime, mut session: mcp.Session, body: str) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Database } {
+    let event = session.feed(std.bytes.of_str(body).view_of())
+    if event is .Some(ev) {
+        match move ev {
+            .CallTool(call) => {
+                let reply = handle_mcp_tool(runtime, call.name, call.arguments_raw)
+                let out = if reply.is_error { mcp.Tool.Result.error(reply.text) } else { mcp.Tool.Result.text(reply.text) }
+                let _ = session.reply_tool(call.id, move out)
+            },
+            _ => (),
+        }
+    }
+    let text = outbound_text(mut session)
+    let is_notification = text == ""
+    (text, is_notification)
+}
+
+pub fn serve_mcp_http(runtime: McpRuntime, addr: str, token: str) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, Database } {
+    let parsed = try { std.sys.SocketAddr.parse(addr)? } catch { std.Malformed { .. } => {
+        let xe = new_error(.CfgInvalid, "invalid mcp http addr", [detail_str("addr", addr)])
+        let rendered = render_error(.Json, xe)
+        let _ = try { std.sys.Stdio.write_out(rendered.stdout)? } catch { std.sys.IoError { .. } => () }
+        return xe.code.exit_code()
+    } }
+    let listener = try { std.sys.Net.listen(parsed, std.sys.ListenOptions { backlog: 16 })? } catch {
+        std.sys.IoError { .. } => {
+            let _ = try { std.sys.Stdio.write_err_bytes("failed to listen on $addr\n")? } catch { std.sys.IoError { .. } => () }
+            return 1
+        }
+    }
+    let sessions: Vec<HttpSession> = []
+    let next_id: u64 = 1
+    loop {
+        if false { let _ = try { std.sys.Net.close(move listener)? } catch { std.sys.IoError { .. } => () }; break }
+        let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => continue }
+        let req = read_http_request(conn)
+        if req is .None {
+            let _ = try { std.sys.Net.close(move conn)? } catch { std.sys.IoError { .. } => () }
+            continue
+        }
+        let request = req ?? HttpRequest { method: "", path: "", headers: [], body: "" }
+        let auth = std.text.trim(header_get(request.headers.view_of(), "authorization"))
+        let response = ""
+        if auth == "" {
+            response = http_response("401 Unauthorized", "text/plain; charset=utf-8", "", "authorization header is required\n")
+        } else if !auth.starts_with("Bearer ") {
+            response = http_response("401 Unauthorized", "text/plain; charset=utf-8", "", "unauthorized\n")
+        } else if !constant_time_eq(auth[7..auth.len()].clone(), token) {
+            response = http_response("401 Unauthorized", "text/plain; charset=utf-8", "", "unauthorized\n")
+        } else if request.method == "GET" {
+            response = http_response("405 Method Not Allowed", "text/plain; charset=utf-8", "Allow: POST, DELETE\r\n", "method not allowed\n")
+        } else if request.method == "DELETE" {
+            let sid = header_get(request.headers.view_of(), "mcp-session-id")
+            let kept: Vec<HttpSession> = []
+            for s in sessions { if s.id != sid { kept.push(s.clone()) } }
+            sessions = kept
+            response = http_response("200 OK", "", "", "")
+        } else if request.method != "POST" {
+            response = http_response("405 Method Not Allowed", "text/plain; charset=utf-8", "Allow: POST, DELETE\r\n", "method not allowed\n")
+        } else {
+            let sid = header_get(request.headers.view_of(), "mcp-session-id")
+            let index: Option<u64> = .None
+            if sid != "" {
+                for i in 0..sessions.len() {
+                    if sessions[i].id == sid { index = .Some(i) }
+                }
+            }
+            let created = false
+            if index is .None {
+                match new_session(runtime.clone()) {
+                    .Err(message) => {
+                        response = http_response("500 Internal Server Error", "text/plain; charset=utf-8", "", message)
+                    },
+                    .Ok(session) => {
+                        let id = "blood-$next_id"
+                        next_id = next_id + 1
+                        sessions.push(HttpSession { id, session })
+                        index = .Some(sessions.len() - 1)
+                        created = true
+                    },
+                }
+            }
+            if index is .Some(i) {
+                let (text, notification) = dispatch_http_body(runtime.clone(), mut sessions[i].session, request.body)
+                let created_id = sessions[i].id.clone()
+                if notification {
+                    response = http_response("202 Accepted", "", "", "")
+                } else {
+                    let extra = if created { "Mcp-Session-Id: ${created_id}\r\n" } else { "" }
+                    response = http_response("200 OK", "application/json", extra, text)
+                }
+            }
+        }
+        let _ = try { std.sys.Net.send(conn, std.bytes.of_str(response).view_of())? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Net.close(move conn)? } catch { std.sys.IoError { .. } => () }
+    }
+    0
+}

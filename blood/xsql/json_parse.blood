@@ -1,0 +1,44 @@
+/// Decode JSON text into the ordered Json value.
+namespace xsql
+
+pub fn parse_json_cursor(c: std.json.Cursor) -> Json fails { std.json.Bad } {
+    let kind = c.kind()?
+    match kind {
+        .Null => .Null,
+        .Bool => .Bool(c.as_bool()?),
+        .Number => {
+            let raw = c.raw()?
+            let text = std.bytes.to_str(raw) ?? "0"
+            if text.contains(".") || text.contains("e") || text.contains("E") {
+                let f = std.num.parse_f64(text) ?? 0.0
+                .Float(f)
+            } else {
+                let n = std.text.parse_i64(text) ?? 0
+                .Int(n)
+            }
+        },
+        .Str => .Str(c.as_str()?),
+        .Array => {
+            let items: Vec<Json> = []
+            let cur = c
+            while cur.next_elem()? is .Some(elem) {
+                items.push(parse_json_cursor(elem)?)
+            }
+            .Array(items)
+        },
+        .Object => {
+            let fields: Vec<JsonField> = []
+            let cur = c
+            while cur.next_field()? is .Some(field) {
+                let key = std.bytes.to_str(field.key_raw) ?? ""
+                let value = parse_json_cursor(field.value)?
+                fields.push(json_field(key, value))
+            }
+            .Object(fields)
+        },
+    }
+}
+
+pub fn parse_json_text(text: str) -> Json fails { std.json.Bad } {
+    parse_json_cursor(std.json.Cursor.new(text))?
+}

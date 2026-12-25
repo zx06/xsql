@@ -1,0 +1,350 @@
+/// xsql.yaml loading, profile resolution, and config writes.
+namespace xsql
+
+pub struct Profile {
+    pub description: str = "",
+    pub format: str = "",
+    pub db: str = "",
+    pub dsn: str = "",
+    pub host: str = "",
+    pub port: i64 = 0,
+    pub user: str = "",
+    pub password: str = "",
+    pub database: str = "",
+    pub allow_plaintext: bool = false,
+    pub unsafe_allow_write: bool = false,
+    pub query_timeout: i64 = 0,
+    pub schema_timeout: i64 = 0,
+    pub max_rows: i64 = 0,
+    pub ssh_proxy: str = "",
+    pub local_port: i64 = 0,
+}
+
+pub struct SshProxy {
+    pub host: str = "",
+    pub port: i64 = 0,
+    pub user: str = "",
+    pub identity_file: str = "",
+    pub passphrase: str = "",
+    pub known_hosts_file: str = "",
+    pub skip_host_key: bool = false,
+}
+
+pub struct NamedProfile {
+    pub name: str,
+    pub profile: Profile,
+}
+
+pub struct NamedProxy {
+    pub name: str,
+    pub proxy: SshProxy,
+}
+
+pub struct McpHttp {
+    pub addr: str = "",
+    pub auth_token: str = "",
+    pub allow_plaintext_token: bool = false,
+}
+
+pub struct McpConfig {
+    pub transport: str = "",
+    pub http: McpHttp = McpHttp {},
+    pub max_rows: i64 = 0,
+    pub max_rows_limit: i64 = 0,
+    pub max_response_bytes: i64 = 0,
+}
+
+pub struct StatsConfig {
+    pub enabled: bool = false,
+    pub log_sql: bool = false,
+    pub file_path: str = "",
+    pub retention_days: i64 = 0,
+}
+
+pub struct ConfigFile {
+    pub ssh_proxies: Vec<NamedProxy> = [],
+    pub profiles: Vec<NamedProfile> = [],
+    pub mcp: McpConfig = McpConfig {},
+    pub stats: StatsConfig = StatsConfig {},
+}
+
+pub struct LoadedConfig {
+    pub file: ConfigFile,
+    pub path: str,
+    pub error: Option<XError>,
+}
+
+pub fn empty_config() -> ConfigFile { ConfigFile {} }
+
+pub fn find_profile(profiles: [NamedProfile], name: str) -> Option<Profile> {
+    for p in profiles {
+        if p.name == name { return .Some(p.profile.clone()) }
+    }
+    .None
+}
+
+pub fn find_proxy(proxies: [NamedProxy], name: str) -> Option<SshProxy> {
+    for p in proxies {
+        if p.name == name { return .Some(p.proxy.clone()) }
+    }
+    .None
+}
+
+priv fn yaml_text(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    match doc.as_str(id) {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+priv fn yaml_bool(doc: yaml.Doc, id: yaml.NodeId) -> bool {
+    match doc.as_bool(id) {
+        .Some(b) => b,
+        .None => {
+            let s = std.text.lower(yaml_text(doc, id))
+            s == "true" || s == "1" || s == "yes"
+        },
+    }
+}
+
+priv fn yaml_int(doc: yaml.Doc, id: yaml.NodeId) -> i64 {
+    let s = yaml_text(doc, id)
+    std.text.parse_i64(s) ?? 0
+}
+
+priv fn map_get(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    doc.get(id, key)
+}
+
+priv fn read_profile(doc: yaml.Doc, id: yaml.NodeId) -> Profile {
+    let p = Profile {}
+    if map_get(doc, id, "description") is .Some(n) { p.description = yaml_text(doc, n) }
+    if map_get(doc, id, "format") is .Some(n) { p.format = yaml_text(doc, n) }
+    if map_get(doc, id, "db") is .Some(n) { p.db = yaml_text(doc, n) }
+    if map_get(doc, id, "dsn") is .Some(n) { p.dsn = yaml_text(doc, n) }
+    if map_get(doc, id, "host") is .Some(n) { p.host = yaml_text(doc, n) }
+    if map_get(doc, id, "port") is .Some(n) { p.port = yaml_int(doc, n) }
+    if map_get(doc, id, "user") is .Some(n) { p.user = yaml_text(doc, n) }
+    if map_get(doc, id, "password") is .Some(n) { p.password = yaml_text(doc, n) }
+    if map_get(doc, id, "database") is .Some(n) { p.database = yaml_text(doc, n) }
+    if map_get(doc, id, "allow_plaintext") is .Some(n) { p.allow_plaintext = yaml_bool(doc, n) }
+    if map_get(doc, id, "unsafe_allow_write") is .Some(n) { p.unsafe_allow_write = yaml_bool(doc, n) }
+    if map_get(doc, id, "query_timeout") is .Some(n) { p.query_timeout = yaml_int(doc, n) }
+    if map_get(doc, id, "schema_timeout") is .Some(n) { p.schema_timeout = yaml_int(doc, n) }
+    if map_get(doc, id, "max_rows") is .Some(n) { p.max_rows = yaml_int(doc, n) }
+    if map_get(doc, id, "ssh_proxy") is .Some(n) { p.ssh_proxy = yaml_text(doc, n) }
+    if map_get(doc, id, "local_port") is .Some(n) { p.local_port = yaml_int(doc, n) }
+    p
+}
+
+priv fn read_proxy(doc: yaml.Doc, id: yaml.NodeId) -> SshProxy {
+    let p = SshProxy {}
+    if map_get(doc, id, "host") is .Some(n) { p.host = yaml_text(doc, n) }
+    if map_get(doc, id, "port") is .Some(n) { p.port = yaml_int(doc, n) }
+    if map_get(doc, id, "user") is .Some(n) { p.user = yaml_text(doc, n) }
+    if map_get(doc, id, "identity_file") is .Some(n) { p.identity_file = yaml_text(doc, n) }
+    if map_get(doc, id, "passphrase") is .Some(n) { p.passphrase = yaml_text(doc, n) }
+    if map_get(doc, id, "known_hosts_file") is .Some(n) { p.known_hosts_file = yaml_text(doc, n) }
+    if map_get(doc, id, "skip_host_key") is .Some(n) { p.skip_host_key = yaml_bool(doc, n) }
+    p
+}
+
+priv fn read_named_profiles(doc: yaml.Doc, id: yaml.NodeId) -> Vec<NamedProfile> {
+    let out: Vec<NamedProfile> = []
+    let count = doc.pair_count(id)
+    for i in 0..count {
+        if doc.at(id, i * 2) is .Some(key_id) {
+            if doc.at(id, i * 2 + 1) is .Some(val_id) {
+                out.push(NamedProfile { name: yaml_text(doc, key_id), profile: read_profile(doc, val_id) })
+            }
+        }
+    }
+    out
+}
+
+priv fn read_named_proxies(doc: yaml.Doc, id: yaml.NodeId) -> Vec<NamedProxy> {
+    let out: Vec<NamedProxy> = []
+    let count = doc.pair_count(id)
+    for i in 0..count {
+        if doc.at(id, i * 2) is .Some(key_id) {
+            if doc.at(id, i * 2 + 1) is .Some(val_id) {
+                out.push(NamedProxy { name: yaml_text(doc, key_id), proxy: read_proxy(doc, val_id) })
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_config_text(text: str) -> Result<ConfigFile, str> {
+    let doc = try { yaml.parse(text)? } catch {
+        err => return .Err("invalid config file"),
+    }
+    let cfg = ConfigFile {}
+    if doc.root_id() is .Some(root) {
+        if doc.kind(root) is .Map {
+            if map_get(doc, root, "profiles") is .Some(n) {
+                if doc.kind(n) is .Map { cfg.profiles = read_named_profiles(doc, n) }
+            }
+            if map_get(doc, root, "ssh_proxies") is .Some(n) {
+                if doc.kind(n) is .Map { cfg.ssh_proxies = read_named_proxies(doc, n) }
+            }
+            if map_get(doc, root, "mcp") is .Some(n) {
+                if map_get(doc, n, "transport") is .Some(v) { cfg.mcp.transport = yaml_text(doc, v) }
+                if map_get(doc, n, "max_rows") is .Some(v) { cfg.mcp.max_rows = yaml_int(doc, v) }
+                if map_get(doc, n, "max_rows_limit") is .Some(v) { cfg.mcp.max_rows_limit = yaml_int(doc, v) }
+                if map_get(doc, n, "max_response_bytes") is .Some(v) { cfg.mcp.max_response_bytes = yaml_int(doc, v) }
+                if map_get(doc, n, "http") is .Some(h) {
+                    if map_get(doc, h, "addr") is .Some(v) { cfg.mcp.http.addr = yaml_text(doc, v) }
+                    if map_get(doc, h, "auth_token") is .Some(v) { cfg.mcp.http.auth_token = yaml_text(doc, v) }
+                    if map_get(doc, h, "allow_plaintext_token") is .Some(v) { cfg.mcp.http.allow_plaintext_token = yaml_bool(doc, v) }
+                }
+            }
+            if map_get(doc, root, "stats") is .Some(n) {
+                if map_get(doc, n, "enabled") is .Some(v) { cfg.stats.enabled = yaml_bool(doc, v) }
+                if map_get(doc, n, "log_sql") is .Some(v) { cfg.stats.log_sql = yaml_bool(doc, v) }
+                if map_get(doc, n, "file_path") is .Some(v) { cfg.stats.file_path = yaml_text(doc, v) }
+                if map_get(doc, n, "retention_days") is .Some(v) { cfg.stats.retention_days = yaml_int(doc, v) }
+            }
+        }
+    }
+    .Ok(cfg)
+}
+
+pub fn env_or(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name) ?? ""
+}
+
+pub fn read_text_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, 8_388_608)? } catch {
+        err => return .Err(if err.kind is .NotFound { "not_found" } else { "read_failed" }),
+    }
+    let text = try { bytes.to_str()? } catch { std.Malformed { .. } => return .Err("read_failed") }
+    .Ok(text)
+}
+
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let got = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn home_dir(prefer_env: bool) -> str needs { std.sys.Env } {
+    if prefer_env {
+        let h = env_or("XSQL_HOMEDIR")
+        if h != "" { return h }
+    }
+    std.sys.home_dir() ?? ""
+}
+
+pub fn work_dir() -> str needs { std.sys.Env } {
+    let w = env_or("XSQL_WORKDIR")
+    if w != "" { return w }
+    env_or("PWD")
+}
+
+pub fn join_path(base: str, child: str) -> str {
+    if base == "" { return child.clone() }
+    std.path.join(base, child)
+}
+
+pub fn is_abs(path: str) -> bool { path.starts_with("/") }
+
+pub fn default_home_config(home: str) -> str {
+    join_path(join_path(join_path(home, ".config"), "xsql"), "xsql.yaml")
+}
+
+pub fn load_config(config_path: str, work: str, home: str) -> LoadedConfig needs { std.sys.Fs } {
+    if config_path != "" {
+        let abs = config_path.clone()
+        if !is_abs(abs) { abs = join_path(work, config_path) }
+        let text = read_text_file(abs)
+        match text {
+            .Err(e) => {
+                if e == "not_found" {
+                    return LoadedConfig { file: empty_config(), path: "", error: .Some(new_error(.CfgNotFound, "config file not found", [detail_str("path", abs)])) }
+                }
+                return LoadedConfig { file: empty_config(), path: "", error: .Some(new_error(.CfgInvalid, "failed to read config file", [detail_str("path", abs)])) }
+            },
+            .Ok(body) => {
+                match parse_config_text(body) {
+                    .Ok(file) => return LoadedConfig { file, path: abs, error: .None },
+                    .Err(_) => return LoadedConfig { file: empty_config(), path: "", error: .Some(new_error(.CfgInvalid, "invalid config file", [detail_str("path", abs)])) },
+                }
+            },
+        }
+    }
+    let candidates: Vec<str> = []
+    if work != "" { candidates.push(join_path(work, "xsql.yaml")) }
+    if home != "" { candidates.push(default_home_config(home)) }
+    for p in candidates {
+        let text = read_text_file(p)
+        match text {
+            .Err(e) => {
+                if e == "not_found" { continue }
+                return LoadedConfig { file: empty_config(), path: "", error: .Some(new_error(.CfgInvalid, "failed to read config file", [detail_str("path", p)])) }
+            },
+            .Ok(body) => {
+                match parse_config_text(body) {
+                    .Ok(file) => return LoadedConfig { file, path: p.clone(), error: .None },
+                    .Err(_) => return LoadedConfig { file: empty_config(), path: "", error: .Some(new_error(.CfgInvalid, "invalid config file", [detail_str("path", p)])) },
+                }
+            },
+        }
+    }
+    LoadedConfig { file: empty_config(), path: "", error: .None }
+}
+
+pub fn apply_default_port(mut p: Profile) -> Profile {
+    if p.port == 0 {
+        if p.db == "mysql" { p.port = 3306 }
+        if p.db == "pg" { p.port = 5432 }
+    }
+    p.clone()
+}
+
+pub struct Resolved {
+    pub config_path: str,
+    pub profile_name: str,
+    pub format: str,
+    pub profile: Profile,
+    pub file: ConfigFile,
+    pub error: Option<XError>,
+}
+
+pub fn resolve_config(config_path: str, cli_profile: str, cli_profile_set: bool, cli_format: str, cli_format_set: bool, env_profile: str, env_format: str, work: str, home: str) -> Resolved needs { std.sys.Fs } {
+    let loaded = load_config(config_path, work, home)
+    if loaded.error is .Some(xe) {
+        return Resolved { config_path: "", profile_name: "", format: "auto", profile: Profile {}, file: empty_config(), error: .Some(xe) }
+    }
+    let profile_name = ""
+    if cli_profile_set {
+        profile_name = cli_profile.clone()
+    } else if env_profile != "" {
+        profile_name = env_profile.clone()
+    } else if find_profile(loaded.file.profiles.view_of(), "default") is .Some(_) {
+        profile_name = "default"
+    }
+    let selected = Profile {}
+    if profile_name != "" {
+        if find_profile(loaded.file.profiles.view_of(), profile_name) is .Some(p) {
+            selected = apply_default_port(mut p)
+            if selected.ssh_proxy != "" && find_proxy(loaded.file.ssh_proxies.view_of(), selected.ssh_proxy) is .None {
+                return Resolved { config_path: loaded.path.clone(), profile_name, format: "auto", profile: selected, file: loaded.file.clone(), error: .Some(new_error(.CfgInvalid, "ssh_proxy not found", [detail_str("profile", profile_name), detail_str("ssh_proxy", selected.ssh_proxy)])) }
+            }
+        } else {
+            return Resolved { config_path: loaded.path.clone(), profile_name, format: "auto", profile: Profile {}, file: loaded.file.clone(), error: .Some(new_error(.CfgInvalid, "profile not found", [detail_str("profile", profile_name)])) }
+        }
+    }
+    let format = "auto"
+    if selected.format != "" { format = selected.format.clone() }
+    if env_format != "" { format = env_format.clone() }
+    if cli_format_set { format = cli_format.clone() }
+    Resolved { config_path: loaded.path.clone(), profile_name, format, profile: selected, file: loaded.file.clone(), error: .None }
+}
+
+pub fn mask_secret(raw: str) -> str {
+    if raw == "" { return "" }
+    if raw.starts_with("keyring:") { return raw.clone() }
+    "***"
+}
+
+pub const CONFIG_TEMPLATE: str = "# xsql configuration file\n# Documentation: https://github.com/zx06/xsql/blob/main/docs/config.md\n\nssh_proxies: {}\n  # example:\n  #   host: bastion.example.com\n  #   port: 22\n  #   user: admin\n  #   identity_file: ~/.ssh/id_ed25519\n\nprofiles: {}\n  # example:\n  #   db: mysql\n  #   host: 127.0.0.1\n  #   port: 3306\n  #   user: root\n  #   password: \"keyring:dev/mysql_password\"\n  #   database: mydb\n"

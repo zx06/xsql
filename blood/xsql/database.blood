@@ -1,0 +1,87 @@
+/// Database access boundary. Live PostgreSQL is `Database.Live`; tests provide `Database.Fake`.
+namespace xsql
+
+pub struct DbRequest {
+    pub host: str,
+    pub port: u16,
+    pub user: str,
+    pub password: str,
+    pub database: str,
+    pub sql: str,
+    pub read_only: bool,
+    pub max_rows: i64,
+    pub timeout_seconds: i64,
+}
+
+pub struct QueryData {
+    pub columns: Vec<str>,
+    pub rows: Vec<Vec<Json>>,
+    pub truncated: bool,
+    pub row_count: i64,
+    pub max_rows: i64,
+}
+
+pub struct SchemaColumn {
+    pub name: str,
+    pub col_type: str,
+    pub nullable: bool,
+    pub default_value: str,
+    pub comment: str,
+    pub primary_key: bool,
+}
+
+pub struct SchemaIndex {
+    pub name: str,
+    pub columns: Vec<str>,
+    pub unique: bool,
+    pub primary: bool,
+}
+
+pub struct SchemaForeignKey {
+    pub name: str,
+    pub columns: Vec<str>,
+    pub referenced_table: str,
+    pub referenced_columns: Vec<str>,
+}
+
+pub struct SchemaTable {
+    pub schema: str,
+    pub name: str,
+    pub comment: str,
+    pub columns: Vec<SchemaColumn>,
+    pub indexes: Vec<SchemaIndex>,
+    pub foreign_keys: Vec<SchemaForeignKey>,
+}
+
+pub struct SchemaDump {
+    pub database: str,
+    pub tables: Vec<SchemaTable>,
+}
+
+pub struct SchemaRequest {
+    pub host: str,
+    pub port: u16,
+    pub user: str,
+    pub password: str,
+    pub database: str,
+    pub table_pattern: str,
+    pub include_system: bool,
+    pub timeout_seconds: i64,
+}
+
+pub service Database {
+    fn query(req: DbRequest) -> QueryData fails { XError };
+    fn schema_dump(req: SchemaRequest) -> SchemaDump fails { XError };
+}
+
+/// In-memory database double for tests. It does not open sockets.
+pub layer Database.Fake(move query_data: QueryData, move schema: SchemaDump, move failure: Option<XError>): Database {
+    fn query(_req: DbRequest) -> QueryData fails { XError } {
+        if failure is .Some(xe) { fail xe.clone() }
+        query_data.clone()
+    }
+    fn schema_dump(_req: SchemaRequest) -> SchemaDump fails { XError } {
+        if failure is .Some(xe) { fail xe.clone() }
+        schema.clone()
+    }
+}

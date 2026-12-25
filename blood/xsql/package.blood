@@ -1,0 +1,6 @@
+Package {
+    name: "xsql"
+    version: "0.1.0"
+    entry: "xsql.main"
+    deps: [Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }, Dep { name: "yaml", source: .Blood }, Dep { name: "csv", source: .Blood }, Dep { name: "mcp", source: .Blood }, Dep { name: "jsonrpc", source: .Blood }, Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }, Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

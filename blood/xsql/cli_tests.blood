@@ -1,0 +1,65 @@
+namespace xsql
+
+test "select is accepted by the read-only checker" {
+    assert is_read_only_sql("select 1").ok
+}
+
+test "insert is rejected by the read-only checker" {
+    let verdict = is_read_only_sql("insert into users(name) values ('x')")
+    assert !verdict.ok
+    assert verdict.reason == "forbidden_start: INSERT"
+}
+
+test "multiple statements are rejected" {
+    let verdict = is_read_only_sql("select 1; select 2")
+    assert !verdict.ok
+    assert verdict.reason == "multiple_statements"
+}
+
+test "version json matches the baseline envelope" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(QueryData { columns: [], rows: [], truncated: false, row_count: 0, max_rows: 0 }, SchemaDump { database: "", tables: [] }, .None) } {
+        let out = run_cli(["version", "-f", "json"], false)
+        assert out.exit_code == 0
+        assert out.stdout == "{\"ok\":true,\"schema_version\":1,\"data\":{\"version\":\"dev\",\"commit\":\"none\",\"date\":\"unknown\"}}\n"
+    }
+}
+
+test "query uses the provided database fake" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(QueryData { columns: ["n"], rows: [[.Int(1)]], truncated: false, row_count: 1, max_rows: 0 }, SchemaDump { database: "postgres", tables: [] }, .None) } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Env.TestControl.set("PWD", "/work")
+        std.sys.Env.TestControl.set("HOME", "/home/test")
+        let cfg = "profiles:\n  dev:\n    db: pg\n    host: 127.0.0.1\n    port: 55432\n    user: xsql\n    password: xsqlpw\n    database: postgres\n    allow_plaintext: true\n"
+        std.sys.write_text("/work/xsql.yaml", cfg)?
+        let out = run_cli(["--config", "/work/xsql.yaml", "-p", "dev", "-f", "json", "query", "select 1 as n"], false)
+        assert out.exit_code == 0
+        assert out.stdout.contains("\"n\":1")
+    }
+}
+
+test "read-only query rejects insert before the database fake" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(QueryData { columns: [], rows: [], truncated: false, row_count: 0, max_rows: 0 }, SchemaDump { database: "", tables: [] }, .None) } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Env.TestControl.set("PWD", "/work")
+        std.sys.Env.TestControl.set("HOME", "/home/test")
+        let cfg = "profiles:\n  dev:\n    db: pg\n    host: 127.0.0.1\n    port: 55432\n    user: xsql\n    password: xsqlpw\n    database: postgres\n    allow_plaintext: true\n"
+        std.sys.write_text("/work/xsql.yaml", cfg)?
+        let out = run_cli(["--config", "/work/xsql.yaml", "-p", "dev", "-f", "json", "query", "insert into users(name) values ('x')"], false)
+        assert out.exit_code == 4
+        assert out.stdout.contains("XSQL_RO_BLOCKED")
+    }
+}
+
+test "plaintext password is masked in profile show" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(QueryData { columns: [], rows: [], truncated: false, row_count: 0, max_rows: 0 }, SchemaDump { database: "", tables: [] }, .None) } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Env.TestControl.set("PWD", "/work")
+        std.sys.Env.TestControl.set("HOME", "/home/test")
+        let cfg = "profiles:\n  dev:\n    db: pg\n    host: 127.0.0.1\n    port: 55432\n    user: xsql\n    password: xsqlpw\n    database: postgres\n    allow_plaintext: true\n"
+        std.sys.write_text("/work/xsql.yaml", cfg)?
+        let out = run_cli(["--config", "/work/xsql.yaml", "-f", "json", "profile", "show", "dev"], false)
+        assert out.exit_code == 0
+        assert out.stdout.contains("\"password\":\"***\"")
+        assert !out.stdout.contains("xsqlpw")
+    }
+}

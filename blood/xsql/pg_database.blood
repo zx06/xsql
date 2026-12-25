@@ -1,0 +1,473 @@
+/// Live PostgreSQL access over pkg/pg, including IPv6 and Unix-socket dials.
+namespace xsql
+
+priv fn bytes_text(bytes: [u8]) -> str {
+    let copy: Vec<u8> = []
+    for b in bytes { copy.push(b) }
+    std.sys.decode_utf8_lossy(copy)
+}
+
+priv fn cell_bytes(cell: Option<Vec<u8>>) -> Option<str> {
+    match cell {
+        .None => .None,
+        .Some(b) => .Some(bytes_text(b.view_of())),
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+priv fn decode_bytea(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if text.starts_with("\\x") {
+        let i: u64 = 2
+        while i + 1 < text.len() {
+            let hi = hex_val(std.text.byte(text, i)) ?? 0
+            let lo = hex_val(std.text.byte(text, i + 1)) ?? 0
+            out.push(hi * 16 + lo)
+            i = i + 2
+        }
+        return out
+    }
+    std.bytes.of_str(text)
+}
+
+priv fn trim_frac(s: str) -> str {
+    if !s.contains(".") { return s.clone() }
+    let out = s.clone()
+    while out.ends_with("0") { out = out[0..out.len()-1].clone() }
+    if out.ends_with(".") { out = out[0..out.len()-1].clone() }
+    out
+}
+
+priv fn format_offset(off: str) -> str {
+    if off == "" { return "" }
+    if off.len() == 3 { 
+        let o = off.clone()
+        o.push(":00")
+        return o
+    }
+    if off.len() == 5 && std.text.byte(off, 3) != ':' {
+        let o = off[0..3].clone()
+        o.push(":")
+        o.push(off[3..5])
+        return o
+    }
+    off.clone()
+}
+
+priv fn pg_time_to_rfc3339(text: str, date_only: bool, assume_utc: bool) -> str {
+    if date_only {
+        let out = text.clone()
+        out.push("T00:00:00Z")
+        return out
+    }
+    let body = text.clone()
+    let offset = ""
+    // split timezone suffix
+    let split = body.len()
+    let i = 10
+    while i < body.len() {
+        let b = std.text.byte(body, i)
+        if b == '+' || b == '-' {
+            split = i
+            break
+        }
+        i = i + 1
+    }
+    if split < body.len() {
+        offset = body[split..body.len()].clone()
+        body = body[0..split].clone()
+    }
+    let date = if body.len() >= 10 { body[0..10].clone() } else { body.clone() }
+    let time = if body.len() > 11 { body[11..body.len()].clone() } else { "00:00:00" }
+    time = trim_frac(time)
+    let out = date
+    out.push("T")
+    out.push(time)
+    if offset != "" {
+        out.push(format_offset(offset))
+    } else if assume_utc {
+        out.push("Z")
+    }
+    out
+}
+
+priv fn convert_cell(oid: u32, cell: Option<Vec<u8>>) -> Json {
+    if cell is .None { return .Null }
+    let text = cell_bytes(cell) ?? ""
+    if oid == 16 {
+        return .Bool(text == "t" || text == "true")
+    }
+    if oid == 20 || oid == 21 || oid == 23 || oid == 26 {
+        let n = try { std.text.parse_i64(text)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Str(text) }
+        return .Int(n)
+    }
+    if oid == 700 || oid == 701 {
+        let n = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => return .Str(text) }
+        return .Float(n)
+    }
+    if oid == 17 {
+        let raw = decode_bytea(text)
+        return .Str(std.sys.decode_utf8_lossy(raw))
+    }
+    if oid == 1082 {
+        return .Str(pg_time_to_rfc3339(text, true, true))
+    }
+    if oid == 1114 {
+        return .Str(pg_time_to_rfc3339(text, false, true))
+    }
+    if oid == 1184 {
+        return .Str(pg_time_to_rfc3339(text, false, false))
+    }
+    .Str(text)
+}
+
+priv fn sql_quote(s: str) -> str {
+    let out = "'"
+    for i in 0..s.len() {
+        if std.text.byte(s, i) == '\'' { out.push("''") } else { out.push(s[i..i+1]) }
+    }
+    out.push("'")
+    out
+}
+
+priv fn pg_fail(err: pg.Error, connect: bool) -> XError {
+    match err {
+        .Server(se) => {
+            let code: Code = if connect { .DBConnectFailed } else { .DBExecFailed }
+            let message = if connect { "failed to ping pg" } else { "query failed" }
+            wrap_pg_error(code, message, [detail_str("dialect", "pg")], se.code, se.message)
+        },
+        .Auth(msg) => wrap_error(.DBAuthFailed, "failed to ping pg", [detail_str("dialect", "pg")], msg),
+        .Io(msg) => {
+            let net: NetworkCause = .Failed
+            if msg.contains("refused") { net = .Refused }
+            if msg.contains("timed out") { net = .Timeout }
+            wrap_network_error(.DBConnectFailed, "failed to ping pg", [detail_str("dialect", "pg")], msg, net)
+        },
+        .Config(msg) => new_error(.CfgInvalid, msg, []),
+        .Protocol(msg) => wrap_error(.DBConnectFailed, "failed to ping pg", [detail_str("dialect", "pg")], msg),
+        .Tls(msg) => wrap_error(.DBConnectFailed, "failed to ping pg", [detail_str("dialect", "pg")], msg),
+        .Codec(msg) => wrap_error(.DBExecFailed, "query failed", [detail_str("dialect", "pg")], msg),
+        .Closed => new_error(.DBConnectFailed, "failed to ping pg", [detail_str("dialect", "pg")]),
+        .Unsupported(msg) => wrap_error(.DBConnectFailed, "failed to ping pg", [detail_str("dialect", "pg")], msg),
+    }
+}
+
+priv fn dial_stream(host: str, port: u16) -> pg.TcpTransport needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Clock } fails { XError } {
+    if host.starts_with("/") {
+        let path = host.clone()
+        path.push("/.s.PGSQL.")
+        path.push(std.text.show(port))
+        let fd = try { std.sys.Unix.connect(path)? } catch {
+            err => fail wrap_network_error(.DBConnectFailed, "failed to ping pg", [detail_str("dialect", "pg")], std.text.show(err), .Failed)
+        }
+        return pg.TcpTransport.new(move fd)
+    }
+    if host.contains(":") {
+        let addr = try { std.sys.SocketAddr.parse_ip(host, port)? } catch {
+            std.Malformed { .. } => fail new_error(.CfgInvalid, "invalid pg host", [detail_str("host", host)])
+        }
+        let fd = try { std.sys.Net.connect(addr, .None)? } catch {
+            err => fail wrap_network_error(.DBConnectFailed, "failed to ping pg", [detail_str("dialect", "pg")], std.text.show(err), .Failed)
+        }
+        return pg.TcpTransport.new(move fd)
+    }
+    let cfg = pg.Config { host: host.clone(), port, user: "x", database: "x" }
+    let _ = cfg
+    // IPv4 and hostnames use pkg/pg dial via connect(); caller handles that path.
+    fail new_error(.Internal, "internal dial path", [])
+}
+
+pub fn open_pg(host: str, port: u16, user: str, password: str, database: str, timeout_seconds: i64) -> pg.Conn needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { XError } {
+    let options = ""
+    if timeout_seconds > 0 {
+        options = "-c statement_timeout="
+        let ms = timeout_seconds * 1000
+        options.push("$ms")
+    }
+    let cfg = pg.Config {
+        host: host.clone(),
+        port,
+        user: user.clone(),
+        password: password.clone(),
+        database: database.clone(),
+        sslmode: if host.starts_with("/") { pg.SslMode.Disable } else { pg.SslMode.Prefer },
+        options,
+    }
+    if host.starts_with("/") || host.contains(":") {
+        let stream = dial_stream(host, port)?
+        let conn = try { pg.connect_with_stream(cfg, move stream)? } catch {
+            err => fail pg_fail(err, true)
+        }
+        return conn
+    }
+    let conn = try { pg.connect(cfg)? } catch {
+        err => fail pg_fail(err, true)
+    }
+    conn
+}
+
+priv fn first_text(results: [pg.QueryResult]) -> str {
+    for r in results {
+        if r.rows.len() > 0 && r.rows[0].len() > 0 {
+            return cell_bytes(r.rows[0][0].clone()) ?? ""
+        }
+    }
+    ""
+}
+
+priv fn result_to_query(results: Vec<pg.QueryResult>, max_rows: i64) -> QueryData {
+    let chosen: Option<pg.QueryResult> = .None
+    for r in results {
+        if r.fields.len() > 0 { chosen = .Some(r.clone()) }
+    }
+    if chosen is .None {
+        return QueryData { columns: [], rows: [], truncated: false, row_count: 0, max_rows: 0 }
+    }
+    let result = chosen ?? pg.QueryResult { fields: [], rows: [], rows_affected: 0, command_tag: "" }
+    let columns: Vec<str> = []
+    for f in result.fields { columns.push(f.name.clone()) }
+    let rows: Vec<Vec<Json>> = []
+    let truncated = false
+    for row in result.rows {
+        if max_rows > 0 && rows.len().to_i64() == max_rows {
+            truncated = true
+            break
+        }
+        let cells: Vec<Json> = []
+        for i in 0..row.len() {
+            let oid = if i < result.fields.len() { result.fields[i].type_oid } else { 25 }
+            cells.push(convert_cell(oid, row[i].clone()))
+        }
+        rows.push(cells)
+    }
+    QueryData { columns, rows, truncated, row_count: rows.len().to_i64(), max_rows: if truncated { max_rows } else { 0 } }
+}
+
+pub fn run_query(req: DbRequest) -> QueryData needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { XError } {
+    let conn = open_pg(req.host, req.port, req.user, req.password, req.database, req.timeout_seconds)?
+    if req.read_only {
+        let began = try { conn.simple_query("BEGIN READ ONLY")? } catch {
+            err => {
+                conn.close()
+                fail pg_fail(err, false)
+            }
+        }
+        let _ = began
+        let shown = try { conn.simple_query("SHOW transaction_read_only")? } catch {
+            err => {
+                conn.close()
+                fail pg_fail(err, false)
+            }
+        }
+        let flag = std.text.lower(first_text(shown.view_of()))
+        if flag != "on" {
+            conn.close()
+            fail new_error(.DBExecFailed, "postgresql connection is not in a read-only transaction", [detail_str("dialect", "pg")])
+        }
+    }
+    let results = try { conn.simple_query(req.sql)? } catch {
+        err => {
+            conn.close()
+            fail pg_fail(err, false)
+        }
+    }
+    if req.read_only {
+        let rolled = try { conn.simple_query("ROLLBACK")? } catch { err => [] }
+        let _ = rolled
+    }
+    conn.close()
+    result_to_query(results, req.max_rows)
+}
+
+priv fn like_pattern(pattern: str) -> str {
+    let out = ""
+    for i in 0..pattern.len() {
+        let b = std.text.byte(pattern, i)
+        if b == '\\' || b == '%' || b == '_' {
+            out.push("\\")
+            out.push(pattern[i..i+1])
+        } else if b == '*' {
+            out.push("%")
+        } else if b == '?' {
+            out.push("_")
+        } else {
+            out.push(pattern[i..i+1])
+        }
+    }
+    out
+}
+
+priv fn text_at(row: [Option<Vec<u8>>], i: u64) -> str {
+    if i >= row.len() { return "" }
+    cell_bytes(row[i].clone()) ?? ""
+}
+
+priv fn bool_at(row: [Option<Vec<u8>>], i: u64) -> bool {
+    let t = text_at(row, i)
+    t == "t" || t == "true"
+}
+
+priv fn query_rows(mut conn: pg.Conn, sql: str) -> Vec<Vec<Option<Vec<u8>>>> needs { std.sys.Net, std.sys.Poll } fails { XError } {
+    let results = try { conn.simple_query(sql)? } catch {
+        err => fail pg_fail(err, false)
+    }
+    for r in results {
+        if r.fields.len() > 0 { return r.rows.clone() }
+    }
+    []
+}
+
+pub fn run_schema(req: SchemaRequest) -> SchemaDump needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { XError } {
+    let conn = open_pg(req.host, req.port, req.user, req.password, req.database, req.timeout_seconds)?
+    let db_rows = query_rows(mut conn, "SELECT current_database()") catch {
+        err => { conn.close(); fail err }
+    }
+    let database = if db_rows.len() > 0 { text_at(db_rows[0].view_of(), 0) } else { "" }
+    let schema_sql = if req.include_system {
+        "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT LIKE 'pg_toast%' ORDER BY schema_name"
+    } else {
+        "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_toast') AND schema_name NOT LIKE 'pg_%' ORDER BY schema_name"
+    }
+    let schema_rows = query_rows(mut conn, schema_sql) catch {
+        err => { conn.close(); fail err }
+    }
+    let schemas: Vec<str> = []
+    for row in schema_rows { schemas.push(text_at(row.view_of(), 0)) }
+    let list_sql = "SELECT t.table_schema, t.table_name, obj_description((quote_ident(t.table_schema) || '.' || quote_ident(t.table_name))::regclass, 'pg_class') AS table_comment FROM information_schema.tables t WHERE t.table_schema = ANY(ARRAY["
+    for i in 0..schemas.len() {
+        if i > 0 { list_sql.push(",") }
+        list_sql.push(sql_quote(schemas[i]))
+    }
+    list_sql.push("]) AND t.table_type = 'BASE TABLE'")
+    if req.table_pattern != "" {
+        list_sql.push(" AND t.table_name LIKE ")
+        list_sql.push(sql_quote(like_pattern(req.table_pattern)))
+    }
+    list_sql.push(" ORDER BY t.table_schema, t.table_name")
+    let table_rows = query_rows(mut conn, list_sql) catch {
+        err => { conn.close(); fail err }
+    }
+    let tables: Vec<SchemaTable> = []
+    for row in table_rows {
+        let schema = text_at(row.view_of(), 0)
+        let name = text_at(row.view_of(), 1)
+        let comment = text_at(row.view_of(), 2)
+        let cols_sql = "SELECT c.column_name, CASE WHEN c.data_type = 'USER-DEFINED' THEN c.udt_name WHEN c.character_maximum_length IS NOT NULL THEN c.data_type || '(' || c.character_maximum_length || ')' WHEN c.numeric_precision IS NOT NULL AND c.numeric_scale IS NOT NULL THEN c.data_type || '(' || c.numeric_precision || ',' || c.numeric_scale || ')' WHEN c.numeric_precision IS NOT NULL THEN c.data_type || '(' || c.numeric_precision || ')' ELSE c.data_type END AS column_type, c.is_nullable, c.column_default, col_description((quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass, c.ordinal_position) AS column_comment, CASE WHEN pk.column_name IS NOT NULL THEN true ELSE false END AS is_primary FROM information_schema.columns c LEFT JOIN (SELECT kcu.table_schema, kcu.table_name, kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema WHERE tc.constraint_type = 'PRIMARY KEY') pk ON c.table_schema = pk.table_schema AND c.table_name = pk.table_name AND c.column_name = pk.column_name WHERE c.table_schema = "
+        cols_sql.push(sql_quote(schema))
+        cols_sql.push(" AND c.table_name = ")
+        cols_sql.push(sql_quote(name))
+        cols_sql.push(" ORDER BY c.ordinal_position")
+        let col_rows = query_rows(mut conn, cols_sql) catch {
+            err => { conn.close(); fail err }
+        }
+        let columns: Vec<SchemaColumn> = []
+        for c in col_rows {
+            columns.push(SchemaColumn {
+                name: text_at(c.view_of(), 0),
+                col_type: text_at(c.view_of(), 1),
+                nullable: text_at(c.view_of(), 2) == "YES",
+                default_value: text_at(c.view_of(), 3),
+                comment: text_at(c.view_of(), 4),
+                primary_key: bool_at(c.view_of(), 5),
+            })
+        }
+        let idx_sql = "SELECT i.relname AS index_name, a.attname AS column_name, NOT ix.indisunique AS is_non_unique, ix.indisprimary AS is_primary, array_position(ix.indkey, a.attnum) AS column_position FROM pg_class t JOIN pg_index ix ON t.oid = ix.indrelid JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_namespace n ON t.relnamespace = n.oid JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) WHERE n.nspname = "
+        idx_sql.push(sql_quote(schema))
+        idx_sql.push(" AND t.relname = ")
+        idx_sql.push(sql_quote(name))
+        idx_sql.push(" ORDER BY i.relname, array_position(ix.indkey, a.attnum)")
+        let idx_rows = query_rows(mut conn, idx_sql) catch {
+            err => { conn.close(); fail err }
+        }
+        let indexes: Vec<SchemaIndex> = []
+        for ir in idx_rows {
+            let iname = text_at(ir.view_of(), 0)
+            let col = text_at(ir.view_of(), 1)
+            let found = false
+            for idx in mut indexes {
+                if idx.name == iname {
+                    idx.columns.push(col.clone())
+                    found = true
+                }
+            }
+            if !found {
+                indexes.push(SchemaIndex { name: iname, columns: [col], unique: !bool_at(ir.view_of(), 2), primary: bool_at(ir.view_of(), 3) })
+            }
+        }
+        // sort indexes by name
+        let indexes = sort_indexes(mut indexes)
+        let fk_sql = "SELECT con.conname AS constraint_name, att.attname AS column_name, ref_cls.relname AS referenced_table, ref_att.attname AS referenced_column, u.ord AS ordinal_position FROM pg_constraint con JOIN pg_class cls ON cls.oid = con.conrelid JOIN pg_namespace nsp ON nsp.oid = cls.relnamespace JOIN pg_class ref_cls ON ref_cls.oid = con.confrelid CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS u(attnum, ref_attnum, ord) JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = u.attnum JOIN pg_attribute ref_att ON ref_att.attrelid = con.confrelid AND ref_att.attnum = u.ref_attnum WHERE con.contype = 'f' AND nsp.nspname = "
+        fk_sql.push(sql_quote(schema))
+        fk_sql.push(" AND cls.relname = ")
+        fk_sql.push(sql_quote(name))
+        fk_sql.push(" ORDER BY con.conname, u.ord")
+        let fk_rows = query_rows(mut conn, fk_sql) catch {
+            err => { conn.close(); fail err }
+        }
+        let foreign_keys: Vec<SchemaForeignKey> = []
+        for fr in fk_rows {
+            let fname = text_at(fr.view_of(), 0)
+            let col = text_at(fr.view_of(), 1)
+            let ref_table = text_at(fr.view_of(), 2)
+            let ref_col = text_at(fr.view_of(), 3)
+            let found = false
+            for fk in mut foreign_keys {
+                if fk.name == fname {
+                    fk.columns.push(col.clone())
+                    fk.referenced_columns.push(ref_col.clone())
+                    found = true
+                }
+            }
+            if !found {
+                foreign_keys.push(SchemaForeignKey { name: fname, columns: [col], referenced_table: ref_table, referenced_columns: [ref_col] })
+            }
+        }
+        tables.push(SchemaTable { schema, name, comment, columns, indexes, foreign_keys })
+    }
+    conn.close()
+    SchemaDump { database, tables }
+}
+
+priv fn less_name(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ca = std.text.byte(a, i)
+        let cb = std.text.byte(b, i)
+        if ca < cb { return true }
+        if ca > cb { return false }
+    }
+    a.len() < b.len()
+}
+
+priv fn sort_indexes(mut indexes: Vec<SchemaIndex>) -> Vec<SchemaIndex> {
+    let n = indexes.len()
+    if n < 2 { return indexes.clone() }
+    for i in 1..n {
+        let j = i
+        while j > 0 {
+            if less_name(indexes[j].name, indexes[j - 1].name) {
+                let tmp = indexes[j].clone()
+                indexes[j] = indexes[j - 1].clone()
+                indexes[j - 1] = tmp
+                j = j - 1
+            } else { break }
+        }
+    }
+    indexes.clone()
+}
+
+pub layer Database.Live: Database needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn query(req: DbRequest) -> QueryData fails { XError } {
+        run_query(req)?
+    }
+    fn schema_dump(req: SchemaRequest) -> SchemaDump fails { XError } {
+        run_schema(req)?
+    }
+}
