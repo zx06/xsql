@@ -1,0 +1,160 @@
+/// CLI types, format selection, and top-level command dispatch.
+namespace xsql
+
+pub struct Cli {
+    pub config: str = "",
+    pub config_set: bool = false,
+    pub profile: str = "",
+    pub profile_set: bool = false,
+    pub format: str = "auto",
+    pub format_set: bool = false,
+    pub attrs: Vec<str> = [],
+    pub command: str = "",
+    pub sub: str = "",
+    pub args: Vec<str> = [],
+    pub unsafe_allow_write: bool = false,
+    pub allow_plaintext: bool = false,
+    pub max_rows: i64 = 0,
+    pub max_rows_set: bool = false,
+    pub query_timeout: i64 = 0,
+    pub query_timeout_set: bool = false,
+    pub schema_timeout: i64 = 0,
+    pub schema_timeout_set: bool = false,
+    pub table_pattern: str = "",
+    pub include_system: bool = false,
+    pub path: str = "",
+    pub stats_profile: str = "",
+    pub stats_json: bool = false,
+    pub stats_limit: i64 = 100,
+    pub mcp_transport: str = "stdio",
+    pub mcp_transport_set: bool = false,
+    pub http_addr: str = "127.0.0.1:8787",
+    pub http_addr_set: bool = false,
+    pub http_auth_token: str = "",
+    pub http_auth_token_set: bool = false,
+    pub help: bool = false,
+    pub help_text: str = "",
+    pub error: Option<XError>,
+}
+
+pub struct Outcome {
+    pub stdout: str,
+    pub stderr: str,
+    pub exit_code: u8,
+}
+
+pub fn fail_out(format: Format, xe: XError) -> Outcome {
+    let rendered = render_error(format, xe)
+    Outcome { stdout: rendered.stdout, stderr: rendered.stderr, exit_code: xe.code.exit_code() }
+}
+
+pub fn ok_out(rendered: Rendered) -> Outcome {
+    Outcome { stdout: rendered.stdout.clone(), stderr: rendered.stderr.clone(), exit_code: 0 }
+}
+
+priv fn choose_format(format_str: str, stdout_tty: bool) -> Result<Format, XError> {
+    if parse_format(format_str) is .Some(f) {
+        return .Ok(resolve_auto(f, stdout_tty))
+    }
+    .Err(new_error(.CfgInvalid, "invalid output format", [detail_str("format", format_str)]))
+}
+
+priv fn error_format(format_str: str, stdout_tty: bool) -> Format {
+    let f = parse_format(format_str) ?? .Auto
+    resolve_auto(f, stdout_tty)
+}
+
+priv fn help_text() -> str {
+    "Usage:\n  xsql [command]\n\nAvailable Commands:\n  config      Manage configuration\n  mcp         MCP (Model Context Protocol) server commands\n  profile     Manage profiles\n  proxy       Start a port forwarding proxy (replaces ssh -L)\n  query       Execute a SQL query (read-only by default)\n  schema      Database schema operations\n  spec        Export tool spec for AI/agents\n  stats       Show usage statistics\n  version     Print version information\n\nFlags:\n      --attr stringArray   Attribute key=value pair (repeatable)\n      --config string      Config file path (YAML); default: ./xsql.yaml or $$HOME/.config/xsql/xsql.yaml\n  -f, --format string      Output format: json|yaml|table|csv|auto (default \"auto\")\n  -h, --help               help for xsql\n  -p, --profile string     Profile name (config: profiles.<name>)\n\nUse \"xsql [command] --help\" for more information about a command.\n"
+}
+
+priv fn replace_all(s: str, from: str, to: str) -> str {
+    let parts = std.text.split(s, from)
+    std.text.join(parts, to)
+}
+
+priv fn run_version(format: Format) -> Outcome {
+    let data: Json = .Object([
+        json_field("version", .Str("dev")),
+        json_field("commit", .Str("none")),
+        json_field("date", .Str("unknown")),
+    ])
+    ok_out(render_success(format, data, .IndentedJson))
+}
+
+priv fn run_spec(format: Format) -> Outcome {
+    if format is .Json {
+        return Outcome { stdout: baseline_spec_json(), stderr: "", exit_code: 0 }
+    }
+    let parsed = try { parse_json_text(baseline_spec_json())? } catch { std.json.Bad { .. } => return fail_out(format, new_error(.Internal, "failed to parse spec", [])) }
+    let data = if parsed is .Object(fields) { object_get(fields.view_of(), "data") ?? parsed.clone() } else { parsed }
+    let rendered = render_success(format, data, .IndentedJson)
+    if format is .Table {
+        let text = rendered.stdout
+        text = replace_all(text, "<", "\\u003c")
+        text = replace_all(text, ">", "\\u003e")
+        text = replace_all(text, "&", "\\u0026")
+        return Outcome { stdout: text, stderr: rendered.stderr, exit_code: 0 }
+    }
+    ok_out(rendered)
+}
+
+pub fn run_cli(argv: [str], stdout_tty: bool) -> Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Database } {
+    let cli = parse_cli(argv)
+    let fmt_for_error = error_format(cli.format, stdout_tty)
+    if cli.error is .Some(xe) { return fail_out(fmt_for_error, xe) }
+    if cli.help {
+        let text = if cli.help_text != "" { cli.help_text.clone() } else { help_text() }
+        return Outcome { stdout: text, stderr: "", exit_code: 0 }
+    }
+
+    let work = work_dir()
+    let home = home_dir(true)
+    let resolved = resolve_config(ResolveOptions {
+        config_path: cli.config.clone(),
+        cli_profile: cli.profile.clone(),
+        cli_profile_set: cli.profile_set,
+        cli_format: cli.format.clone(),
+        cli_format_set: cli.format_set,
+        env_profile: env_or("XSQL_PROFILE"),
+        env_format: env_or("XSQL_FORMAT"),
+        work: work.clone(),
+        home: home.clone(),
+    })
+    let format_name = resolved.format.clone()
+    let err_fmt = error_format(format_name, stdout_tty)
+    if cli.config_set && cli.config == "" {
+        return fail_out(err_fmt, new_error(.CfgInvalid, "config path is empty", []))
+    }
+    if resolved.error is .Some(xe) {
+        return fail_out(err_fmt, xe)
+    }
+    let attrs = parse_attrs(cli.attrs.view_of(), env_or("XSQL_ATTR"))
+    if validate_attrs(attrs.view_of()) is .Some(xe) { return fail_out(err_fmt, xe) }
+
+    let format = match choose_format(format_name, stdout_tty) {
+        .Ok(f) => f,
+        .Err(xe) => return fail_out(err_fmt, xe),
+    }
+
+    if cli.command == "version" { return run_version(format) }
+    if cli.command == "spec" { return run_spec(format) }
+    if cli.command == "profile" { return handle_profile(cli, format, err_fmt, work) }
+    if cli.command == "config" { return handle_config(cli, format, err_fmt) }
+    if cli.command == "query" { return handle_query(cli, resolved, format, err_fmt, attrs) }
+    if cli.command == "schema" { return handle_schema(cli, resolved, format, err_fmt) }
+    if cli.command == "stats" { return handle_stats(cli, resolved, format, home_dir(false)) }
+    if cli.command == "mcp" {
+        if cli.sub == "server" {
+            return Outcome { stdout: "", stderr: "", exit_code: 0 }
+        }
+        return Outcome { stdout: "MCP (Model Context Protocol) server commands\n", stderr: "", exit_code: 0 }
+    }
+    if cli.command == "proxy" || cli.command == "web" || cli.command == "serve" {
+        return fail_out(err_fmt, new_error(.CfgInvalid, "this command is deferred in the Blood rewrite", []))
+    }
+    let msg = "unknown command \""
+    msg.push(cli.command)
+    msg.push("\" for \"xsql\"")
+    fail_out(err_fmt, new_error(.Internal, msg, []))
+}

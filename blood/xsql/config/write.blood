@@ -3,16 +3,35 @@ namespace xsql
 
 priv fn yaml_quote(s: str) -> str {
     if s == "" { return "\"\"" }
+    let lower = std.text.lower(s)
     let plain = true
+    if lower == "true" || lower == "false" || lower == "null" || lower == "yes" || lower == "no" || lower == "on" || lower == "off" || lower == "~" {
+        plain = false
+    }
+    let numeric = try { let _ = std.text.parse_i64(s)?; true } catch { std.Overflow { .. } | std.Malformed { .. } => false }
+    if numeric { plain = false }
     let b0 = std.text.byte(s, 0)
-    if b0 == ' ' || b0 == '*' || b0 == '\'' || b0 == '"' { plain = false }
+    let blast = std.text.byte(s, s.len() - 1)
+    if b0 == ' ' || b0 == '\t' || blast == ' ' || blast == '\t' || b0 == '*' || b0 == '\'' || b0 == '"' || b0 == '-' || b0 == '?' || b0 == ':' || b0 == '{' || b0 == '[' || b0 == '&' || b0 == '!' || b0 == '|' || b0 == '>' || b0 == '%' || b0 == '@' || b0 == '`' {
+        plain = false
+    }
     for i in 0..s.len() {
         let b = std.text.byte(s, i)
-        if b == ':' || b == '#' || b == '\n' { plain = false }
+        if b == ':' || b == '#' || b == '\n' || b == '\r' || b == '\t' || b == '"' || b == '\\' || b == '{' || b == '}' || b == '[' || b == ']' || b == ',' {
+            plain = false
+        }
     }
     if plain { return s.clone() }
     let out = "\""
-    out.push(s)
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b == '\\' { out.push("\\\\") }
+        else if b == '"' { out.push("\\\"") }
+        else if b == '\n' { out.push("\\n") }
+        else if b == '\r' { out.push("\\r") }
+        else if b == '\t' { out.push("\\t") }
+        else { out.push(s[i..i+1]) }
+    }
     out.push("\"")
     out
 }
@@ -81,9 +100,9 @@ pub fn emit_config(cfg: ConfigFile) -> str {
     out.push("    max_response_bytes: ${cfg.mcp.max_response_bytes}\n")
     out.push("web:\n")
     out.push("    http:\n")
-    out.push("        addr: \"\"\n")
-    out.push("        auth_token: \"\"\n")
-    out.push("        allow_plaintext_token: false\n")
+    out.push("        addr: "); out.push(yaml_quote(cfg.web.http.addr)); out.push("\n")
+    out.push("        auth_token: "); out.push(yaml_quote(cfg.web.http.auth_token)); out.push("\n")
+    out.push("        allow_plaintext_token: "); out.push(bool_text(cfg.web.http.allow_plaintext_token)); out.push("\n")
     out.push("stats:\n")
     out.push("    enabled: "); out.push(bool_text(cfg.stats.enabled)); out.push("\n")
     out.push("    log_sql: "); out.push(bool_text(cfg.stats.log_sql)); out.push("\n")
@@ -155,8 +174,8 @@ pub fn upsert_proxy(mut cfg: ConfigFile, name: str, proxy: SshProxy) -> ConfigFi
 }
 
 priv fn parse_bool_text(s: str) -> bool {
-    let lower = std.text.lower(s)
-    lower == "true" || lower == "1" || lower == "yes"
+    let low = std.text.lower(s)
+    low == "true" || low == "1" || low == "yes"
 }
 
 pub fn set_config_value(mut cfg: ConfigFile, key: str, value: str) -> Result<ConfigFile, XError> {
@@ -164,9 +183,9 @@ pub fn set_config_value(mut cfg: ConfigFile, key: str, value: str) -> Result<Con
     if parts.len() != 3 {
         return .Err(new_error(.CfgInvalid, "invalid key format; use profile.<name>.<field> or ssh_proxy.<name>.<field>", [detail_str("key", key)]))
     }
-    let section = parts[0].clone()
-    let name = parts[1].clone()
-    let field = parts[2].clone()
+    let section = parts[0]
+    let name = parts[1]
+    let field = parts[2]
     if section == "profile" {
         let p = find_profile(cfg.profiles.view_of(), name) ?? Profile {}
         if field == "db" { p.db = value.clone() }

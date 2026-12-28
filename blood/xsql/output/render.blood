@@ -33,7 +33,6 @@ priv fn yaml_plain_ok(s: str) -> bool {
     if s == "" { return false }
     let lower = std.text.lower(s)
     if lower == "true" || lower == "false" || lower == "null" || lower == "yes" || lower == "no" || lower == "on" || lower == "off" || lower == "~" { return false }
-    let parsed = try { std.text.parse_i64(s)? } catch { std.Overflow { .. } | std.Malformed { .. } => 0 }
     let numeric = try { let _ = std.text.parse_i64(s)?; true } catch { std.Overflow { .. } | std.Malformed { .. } => false }
     if numeric { return false }
     let b0 = std.text.byte(s, 0)

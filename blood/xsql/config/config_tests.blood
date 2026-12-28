@@ -1,0 +1,102 @@
+namespace xsql
+
+test "parse_config_text and emit_config preserve web http settings" {
+    let raw = "profiles:\n  dev:\n    db: pg\n    host: 127.0.0.1\n    port: 55432\nweb:\n  http:\n    addr: 127.0.0.1:8788\n    auth_token: \"keyring:web/http_token\"\n    allow_plaintext_token: true\nmcp:\n  transport: streamable_http\n  http:\n    addr: 127.0.0.1:8787\n    auth_token: \"tok:abc\"\n    allow_plaintext_token: true\n  max_rows: 250\n  max_rows_limit: 5000\n  max_response_bytes: 65536\nstats:\n  enabled: true\n  log_sql: true\n  file_path: /tmp/s.jsonl\n  retention_days: 14\n"
+    let parsed = match parse_config_text(raw) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; empty_config() },
+    }
+    assert parsed.web.http.addr == "127.0.0.1:8788"
+    assert parsed.web.http.auth_token == "keyring:web/http_token"
+    assert parsed.web.http.allow_plaintext_token
+    let emitted = emit_config(parsed)
+    let reparsed = match parse_config_text(emitted) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; empty_config() },
+    }
+    assert reparsed.web.http.addr == "127.0.0.1:8788"
+    assert reparsed.web.http.auth_token == "keyring:web/http_token"
+    assert reparsed.web.http.allow_plaintext_token
+    assert reparsed.mcp.http.addr == "127.0.0.1:8787"
+    assert reparsed.mcp.http.auth_token == "tok:abc"
+    assert reparsed.mcp.max_rows == 250
+    assert reparsed.stats.enabled
+    assert reparsed.stats.log_sql
+    assert reparsed.stats.retention_days == 14
+}
+
+test "config set preserves web section without wiping it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(QueryData { columns: [], rows: [], truncated: false, row_count: 0, max_rows: 0 }, SchemaDump { database: "", tables: [] }, .None) } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Env.TestControl.set("PWD", "/work")
+        std.sys.Env.TestControl.set("HOME", "/home/test")
+        let initial = "web:\n  http:\n    addr: 127.0.0.1:9999\n    auth_token: \"secret:val\"\n    allow_plaintext_token: true\nprofiles: {}\n"
+        std.sys.write_text("/work/xsql.yaml", initial)?
+        let out = run_cli(["--config", "/work/xsql.yaml", "-f", "json", "config", "set", "profile.dev.host", "10.0.0.5"], false)
+        assert out.exit_code == 0
+        let loaded = load_config("/work/xsql.yaml", "/work", "/home/test")
+        assert loaded.error is .None
+        assert loaded.file.web.http.addr == "127.0.0.1:9999"
+        assert loaded.file.web.http.auth_token == "secret:val"
+        assert loaded.file.web.http.allow_plaintext_token
+        let dev = find_profile(loaded.file.profiles.view_of(), "dev")
+        assert dev is .Some(_)
+        if dev is .Some(p) { assert p.host == "10.0.0.5" }
+    }
+}
+
+test "config init writes template and rejects existing file" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(QueryData { columns: [], rows: [], truncated: false, row_count: 0, max_rows: 0 }, SchemaDump { database: "", tables: [] }, .None) } {
+        std.sys.Fs.make_dir_all("/work")?
+        let first = run_cli(["-f", "json", "config", "init", "--path", "/work/new.yaml"], false)
+        assert first.exit_code == 0
+        assert path_exists("/work/new.yaml")
+        let second = run_cli(["-f", "json", "config", "init", "--path", "/work/new.yaml"], false)
+        assert second.exit_code == 2
+        assert second.stdout.contains("XSQL_CFG_INVALID")
+    }
+}
+
+test "resolve_config applies CLI > ENV > Config priority and default ports" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        let raw = "profiles:\n  default:\n    db: pg\n    host: 127.0.0.1\n    format: yaml\n  other:\n    db: mysql\n    host: db.local\n    format: csv\n"
+        std.sys.write_text("/work/xsql.yaml", raw)?
+        let r1 = resolve_config(ResolveOptions { work: "/work", home: "/home/u" })
+        assert r1.error is .None
+        assert r1.profile_name == "default"
+        assert r1.profile.port == 5432
+        assert r1.format == "yaml"
+        let r2 = resolve_config(ResolveOptions { env_profile: "other", env_format: "json", work: "/work", home: "/home/u" })
+        assert r2.error is .None
+        assert r2.profile_name == "other"
+        assert r2.profile.port == 3306
+        assert r2.format == "json"
+        let r3 = resolve_config(ResolveOptions { cli_profile: "default", cli_profile_set: true, cli_format: "table", cli_format_set: true, env_profile: "other", env_format: "json", work: "/work", home: "/home/u" })
+        assert r3.error is .None
+        assert r3.profile_name == "default"
+        assert r3.format == "table"
+    }
+}
+
+test "resolve_stats_config honors XSQL_STATS_ENABLED and XSQL_STATS_LOG_SQL" {
+    provide { std.sys.Env.Test } {
+        let base = StatsConfig { enabled: false, log_sql: false, file_path: "/tmp/a.jsonl", retention_days: 7 }
+        std.sys.Env.TestControl.set("XSQL_STATS_ENABLED", "true")
+        std.sys.Env.TestControl.set("XSQL_STATS_LOG_SQL", "1")
+        let st = resolve_stats_config(base)
+        assert st.enabled
+        assert st.log_sql
+        std.sys.Env.TestControl.set("XSQL_STATS_ENABLED", "0")
+        std.sys.Env.TestControl.set("XSQL_STATS_LOG_SQL", "FALSE")
+        let st2 = resolve_stats_config(StatsConfig { enabled: true, log_sql: true })
+        assert !st2.enabled
+        assert !st2.log_sql
+    }
+}
+
+test "mask_secret preserves keyring references and masks plaintext" {
+    assert mask_secret("") == ""
+    assert mask_secret("keyring:dev/db_pw") == "keyring:dev/db_pw"
+    assert mask_secret("hunter2") == "***"
+}

@@ -1,0 +1,10 @@
+namespace xsql
+
+test "error codes map to stable names and exit codes" {
+    assert Code.CfgInvalid.text() == "XSQL_CFG_INVALID"
+    assert Code.CfgInvalid.exit_code() == 2
+    assert Code.ROBlocked.text() == "XSQL_RO_BLOCKED"
+    assert Code.ROBlocked.exit_code() == 4
+    assert Code.Internal.text() == "XSQL_INTERNAL"
+    assert Code.Internal.exit_code() == 10
+}

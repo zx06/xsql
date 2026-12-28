@@ -1,4 +1,4 @@
-/// xsql.yaml loading, profile resolution, and config writes.
+/// xsql.yaml loading, profile resolution, and environment overrides.
 namespace xsql
 
 pub struct Profile {
@@ -54,6 +54,16 @@ pub struct McpConfig {
     pub max_response_bytes: i64 = 0,
 }
 
+pub struct WebHttp {
+    pub addr: str = "",
+    pub auth_token: str = "",
+    pub allow_plaintext_token: bool = false,
+}
+
+pub struct WebConfig {
+    pub http: WebHttp = WebHttp {},
+}
+
 pub struct StatsConfig {
     pub enabled: bool = false,
     pub log_sql: bool = false,
@@ -65,6 +75,7 @@ pub struct ConfigFile {
     pub ssh_proxies: Vec<NamedProxy> = [],
     pub profiles: Vec<NamedProfile> = [],
     pub mcp: McpConfig = McpConfig {},
+    pub web: WebConfig = WebConfig {},
     pub stats: StatsConfig = StatsConfig {},
 }
 
@@ -72,6 +83,18 @@ pub struct LoadedConfig {
     pub file: ConfigFile,
     pub path: str,
     pub error: Option<XError>,
+}
+
+pub struct ResolveOptions {
+    pub config_path: str = "",
+    pub cli_profile: str = "",
+    pub cli_profile_set: bool = false,
+    pub cli_format: str = "",
+    pub cli_format_set: bool = false,
+    pub env_profile: str = "",
+    pub env_format: str = "",
+    pub work: str = "",
+    pub home: str = "",
 }
 
 pub fn empty_config() -> ConfigFile { ConfigFile {} }
@@ -199,6 +222,13 @@ pub fn parse_config_text(text: str) -> Result<ConfigFile, str> {
                     if map_get(doc, h, "allow_plaintext_token") is .Some(v) { cfg.mcp.http.allow_plaintext_token = yaml_bool(doc, v) }
                 }
             }
+            if map_get(doc, root, "web") is .Some(n) {
+                if map_get(doc, n, "http") is .Some(h) {
+                    if map_get(doc, h, "addr") is .Some(v) { cfg.web.http.addr = yaml_text(doc, v) }
+                    if map_get(doc, h, "auth_token") is .Some(v) { cfg.web.http.auth_token = yaml_text(doc, v) }
+                    if map_get(doc, h, "allow_plaintext_token") is .Some(v) { cfg.web.http.allow_plaintext_token = yaml_bool(doc, v) }
+                }
+            }
             if map_get(doc, root, "stats") is .Some(n) {
                 if map_get(doc, n, "enabled") is .Some(v) { cfg.stats.enabled = yaml_bool(doc, v) }
                 if map_get(doc, n, "log_sql") is .Some(v) { cfg.stats.log_sql = yaml_bool(doc, v) }
@@ -214,6 +244,30 @@ pub fn env_or(name: str) -> str needs { std.sys.Env } {
     std.sys.Env.var_non_empty(name) ?? ""
 }
 
+pub fn parse_env_bool(raw: str) -> Option<bool> {
+    let s = std.text.trim(raw)
+    if s == "1" || s == "t" || s == "T" || s == "true" || s == "TRUE" || s == "True" {
+        return .Some(true)
+    }
+    if s == "0" || s == "f" || s == "F" || s == "false" || s == "FALSE" || s == "False" {
+        return .Some(false)
+    }
+    .None
+}
+
+pub fn resolve_stats_config(base: StatsConfig) -> StatsConfig needs { std.sys.Env } {
+    let out = base.clone()
+    let env_enabled = env_or("XSQL_STATS_ENABLED")
+    if env_enabled != "" {
+        if parse_env_bool(env_enabled) is .Some(b) { out.enabled = b }
+    }
+    let env_log_sql = env_or("XSQL_STATS_LOG_SQL")
+    if env_log_sql != "" {
+        if parse_env_bool(env_log_sql) is .Some(b) { out.log_sql = b }
+    }
+    out
+}
+
 pub fn read_text_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
     let bytes = try { std.sys.Fs.read_regular_bounded(path, 8_388_608)? } catch {
         err => return .Err(if err.kind is .NotFound { "not_found" } else { "read_failed" }),
@@ -223,7 +277,7 @@ pub fn read_text_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
 }
 
 pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
-    let got = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+    let _ = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
     true
 }
 
@@ -310,16 +364,16 @@ pub struct Resolved {
     pub error: Option<XError>,
 }
 
-pub fn resolve_config(config_path: str, cli_profile: str, cli_profile_set: bool, cli_format: str, cli_format_set: bool, env_profile: str, env_format: str, work: str, home: str) -> Resolved needs { std.sys.Fs } {
-    let loaded = load_config(config_path, work, home)
+pub fn resolve_config(opts: ResolveOptions) -> Resolved needs { std.sys.Fs } {
+    let loaded = load_config(opts.config_path, opts.work, opts.home)
     if loaded.error is .Some(xe) {
         return Resolved { config_path: "", profile_name: "", format: "auto", profile: Profile {}, file: empty_config(), error: .Some(xe) }
     }
     let profile_name = ""
-    if cli_profile_set {
-        profile_name = cli_profile.clone()
-    } else if env_profile != "" {
-        profile_name = env_profile.clone()
+    if opts.cli_profile_set {
+        profile_name = opts.cli_profile.clone()
+    } else if opts.env_profile != "" {
+        profile_name = opts.env_profile.clone()
     } else if find_profile(loaded.file.profiles.view_of(), "default") is .Some(_) {
         profile_name = "default"
     }
@@ -336,8 +390,8 @@ pub fn resolve_config(config_path: str, cli_profile: str, cli_profile_set: bool,
     }
     let format = "auto"
     if selected.format != "" { format = selected.format.clone() }
-    if env_format != "" { format = env_format.clone() }
-    if cli_format_set { format = cli_format.clone() }
+    if opts.env_format != "" { format = opts.env_format.clone() }
+    if opts.cli_format_set { format = opts.cli_format.clone() }
     Resolved { config_path: loaded.path.clone(), profile_name, format, profile: selected, file: loaded.file.clone(), error: .None }
 }
 

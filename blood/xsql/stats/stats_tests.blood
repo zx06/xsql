@@ -1,0 +1,31 @@
+namespace xsql
+
+test "parse_attrs lets CLI override ENV and validate_attrs checks keys" {
+    let attrs = parse_attrs(["env=prod", "team=core"], "env=dev,agent=codex")
+    assert validate_attrs(attrs.view_of()) is .None
+    let bad = parse_attrs(["bad key=1"], "")
+    assert validate_attrs(bad.view_of()) is .Some(_)
+}
+
+test "append_stats, load_stats, and reset_stats work on MemFs" {
+    provide { std.sys.MemFs } {
+        let p = "/tmp/stats.jsonl"
+        let rec = StatsRecord {
+            ts: "2026-12-28T11:00:00+08:00",
+            cmd: "query",
+            profile: "dev",
+            ok: true,
+            duration_ms: 12,
+            error_code: "",
+            sql: "select 1",
+            attrs: [],
+        }
+        assert append_stats(p, rec)
+        let loaded = load_stats(p)
+        assert loaded.len() == 1
+        assert loaded[0].profile == "dev"
+        assert loaded[0].sql == "select 1"
+        assert reset_stats(p)
+        assert load_stats(p).len() == 0
+    }
+}

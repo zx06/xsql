@@ -259,7 +259,7 @@ priv fn trim_mcp_bytes(input: QueryData, max_bytes: i64, effective_max_rows: i64
     let reason = if data.truncated { "max_rows" } else { "" }
     if max_bytes <= 0 || data.rows.len() == 0 { return (data, reason, 0) }
     if effective_max_rows > 0 && data.max_rows == 0 { data.max_rows = effective_max_rows }
-    let current = mcp_query_payload(data.clone(), clamped, requested, limit, 0, reason)
+    let current = mcp_query_payload(data, clamped, requested, limit, 0, reason)
     if payload_size(current) <= max_bytes { return (data, reason, 0) }
     let combined = if reason == "" { "max_response_bytes" } else { "max_rows,max_response_bytes" }
     let low = 0
@@ -287,7 +287,7 @@ priv fn trim_mcp_bytes(input: QueryData, max_bytes: i64, effective_max_rows: i64
 
 priv fn connect_profile(profile: Profile) -> Result<(str, u16), XError> {
     if profile_db_error(profile) is .Some(xe) { return .Err(xe) }
-    let password = match resolve_secret(profile.password, false, profile.allow_plaintext) {
+    let password = match resolve_secret(profile.password, profile.allow_plaintext) {
         .Ok(p) => p,
         .Err(xe) => return .Err(xe),
     }
@@ -347,7 +347,7 @@ pub fn handle_mcp_tool(runtime: McpRuntime, name: str, arguments_raw: str) -> To
         }
         record_mcp_stats(runtime, "query", profile_name, true, started, "", sql)
         let max_bytes = if runtime.loaded.file.mcp.max_response_bytes > 0 { runtime.loaded.file.mcp.max_response_bytes } else { 512 * 1024 }
-        let (trimmed, reason, bytes) = trim_mcp_bytes(result.clone(), max_bytes, max_rows, clamped, requested, limit)
+        let (trimmed, reason, bytes) = trim_mcp_bytes(result, max_bytes, max_rows, clamped, requested, limit)
         let mut_result = trimmed
         if mut_result.max_rows == 0 && max_rows > 0 { mut_result.max_rows = max_rows }
         return mcp_ok(mcp_query_payload(mut_result, clamped, requested, limit, bytes, reason))
@@ -425,12 +425,8 @@ pub fn handle_mcp_tool(runtime: McpRuntime, name: str, arguments_raw: str) -> To
 }
 
 priv fn record_mcp_stats(runtime: McpRuntime, cmd: str, profile: str, ok: bool, started: i64, error_code: str, sql: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let stats = runtime.loaded.file.stats
-    let enabled = stats.enabled
-    let env_enabled = env_or("XSQL_STATS_ENABLED")
-    if env_enabled == "true" || env_enabled == "1" { enabled = true }
-    if env_enabled == "false" || env_enabled == "0" { enabled = false }
-    if !enabled { return }
+    let stats = resolve_stats_config(runtime.loaded.file.stats)
+    if !stats.enabled { return }
     let now = std.time.wall_ns()
     let path = stats_path(stats.file_path, home_dir(false))
     let rec = StatsRecord {
@@ -443,20 +439,20 @@ priv fn record_mcp_stats(runtime: McpRuntime, cmd: str, profile: str, ok: bool, 
         sql: if stats.log_sql { sql.clone() } else { "" },
         attrs: runtime.attrs.clone(),
     }
-    append_stats(path, rec)
+    let _ = append_stats(path, rec)
 }
 
 pub fn serve_mcp_stdio(runtime: McpRuntime) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, Database } {
     let catalog = match mcp_catalog(runtime.loaded) {
         .Ok(c) => c,
         .Err(message) => {
-            let _ = try { std.sys.Stdio.write_err_bytes("failed to create MCP server: $message\n")? } catch { std.sys.IoError { .. } => () }
+            std.sys.Stdio.eprintln("failed to create MCP server: $message")
             return 1
         },
     }
     let session = try { mcp.Session.new(mcp.Session.Config.new("xsql", "dev"), move catalog)? } catch {
         mcp.Error { message, .. } => {
-            let _ = try { std.sys.Stdio.write_err_bytes("failed to create MCP server: $message\n")? } catch { std.sys.IoError { .. } => () }
+            std.sys.Stdio.eprintln("failed to create MCP server: $message")
             return 1
         }
     }
@@ -464,7 +460,7 @@ pub fn serve_mcp_stdio(runtime: McpRuntime) -> u8 needs { std.sys.Stdio, std.sys
     loop {
         let next = try { runner.next(mut session)? } catch {
             mcp.stdio.Error { message, .. } => {
-                let _ = try { std.sys.Stdio.write_err_bytes("mcp stdio: $message\n")? } catch { std.sys.IoError { .. } => () }
+                std.sys.Stdio.eprintln("mcp stdio: $message")
                 return 1
             }
         }
@@ -472,7 +468,7 @@ pub fn serve_mcp_stdio(runtime: McpRuntime) -> u8 needs { std.sys.Stdio, std.sys
         if next is .Some(event) {
             match move event {
                 .CallTool(call) => {
-                    let reply = handle_mcp_tool(runtime.clone(), call.name, call.arguments_raw)
+                    let reply = handle_mcp_tool(runtime, call.name, call.arguments_raw)
                     let out = if reply.is_error { mcp.Tool.Result.error(reply.text) } else { mcp.Tool.Result.text(reply.text) }
                     let _ = session.reply_tool(call.id, move out)
                 },

@@ -3,8 +3,31 @@
 - 工作树：`/workspace/xsql-blood`
 - 分支：`blood-rewrite`，基于 `a2616d2e411509ba5fb2be28bd4ecd44ae841e60`
 - 上一版本地提交：`85fd2c39354e06e0aec32ae25b0a08c0f873aed7`
-- 2026-12-26：CLI 改为原生 `cli.Command`，本次提交包含本文件。未开 PR，未改 main。`/workspace/xsql-test` 仍在 `combined-pr85v2`。
+- 2026-12-28：按 Blood 规范重构为 7 个能力子目录、拆分 `main.blood` 与 `*_tests.blood`、补齐 `workspace.blood`/`package.blood`/CI/xsql 配置与 `blood lint` 清零。未开 PR，未改 main。`/workspace/xsql-test` 仍在 `combined-pr85v2`。
 - 实现目录：`blood/`
+
+## 2026-12-28 目录规范重构与配置补齐
+
+- **目录与模块化重构**（遵循 `docs/style.md`，保持单一 `namespace xsql`，无多余子 `package.blood`，无 `util/misc/helpers/common`）：
+  - 顶层入口精简为 `blood/xsql/main.blood`（约 20 行），拆分原 643 行入口为 `cli/dispatch.blood` 与 `cli/handlers.blood`。
+  - 按能力拆分为 7 个纯子目录：`cli/`、`config/`、`db/`、`output/`、`errors/`、`stats/`、`mcp/`。
+  - 原 `cli.blood` 中 8 个裸 `struct`/`enum` 补齐 `priv` 可见性修饰。
+  - 测试按模块就近拆分并扩充为 6 个 `*_tests.blood`（`cli/cli_tests.blood`、`config/config_tests.blood`、`db/readonly_tests.blood`、`output/output_tests.blood`、`errors/errors_tests.blood`、`stats/stats_tests.blood`），共 29 项测试。
+- **Blood 工程与 CI 配置补齐**：
+  - `blood/workspace.blood` 固定 `toolchain: "0.0.23"`。
+  - `blood/xsql/package.blood` 显式声明最小能力集 `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`。
+  - `.github/workflows/ci.yml` 新增独立 `blood` job（基于 `anomalyco/blood/.github/actions/setup-blood@v0.0.23`），运行 `blood check`、`blood test`、`blood lint`、`blood build xsql.main`，不影响既有 Go CI。
+  - 清理全部 `blood lint` 告警与建议，当前 `blood lint` 为 `ok: 0 lint findings`。
+- **xsql 配置能力补齐**：
+  - `config/load.blood` 与 `config/write.blood` 补齐 `web.http.addr`、`web.http.auth_token`、`web.http.allow_plaintext_token` 的读取与完整回写（`config set` 不再清空 `web` 配置块），并修复 `yaml_quote` 的转义与特殊标量引号处理。
+  - `resolve_config` 参数收拢为 `ResolveOptions` 结构；新增 `resolve_stats_config` 与 `parse_env_bool`，补齐 `XSQL_STATS_LOG_SQL` 与完整 `ParseBool` 语义（CLI 与 MCP 均生效），同时 `XSQL_MCP_UNSAFE_ALLOW_WRITE` 对齐完整 `ParseBool` 语义。
+  - `main.blood` 接入 `std.sys.Stdio.is_tty(1)`，补齐 `auto` 格式的原生 TTY 检测（非 TTY 输出 JSON，TTY 输出 Table/缩进人类可读格式）。
+- **2026-12-28 验证结果**：
+  - `blood check`：`ok: check`
+  - `blood test`：`29 passed, 0 failed`
+  - `blood lint`：`ok: 0 lint findings`
+  - `blood build xsql.main -o xsql/xsql`：`ok: built xsql.main -> xsql/xsql`
+  - 端到端实测：`config init`、`config set`（含 `web` 配置无损保留）、`auto` 格式非 TTY/伪 TTY 切换，以及本地 PostgreSQL `127.0.0.1:55432` 与 Go 基线对比（`query`、`profile show`、`profile list` 全部 MATCH）。
 
 ## 2026-12-26 CLI 改为 cli.Command
 
@@ -86,7 +109,6 @@ ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0
 - MCP `tools/list` 顺序：Blood 按名称排序，`schema_describe_table`、`schema_dump`、`schema_list_tables` 的顺序与 Go 不同。schema 字段顺序也不同，语义相同。
 - MCP JSON-RPC 字段顺序：Blood 把 `id` 放在末尾，Go 放在前面。
 - 查询超时提示：Go 的 category 提示是网络超时；Blood 因 SQLSTATE 57014 提示查询取消或锁超时。
-- auto 格式未检测 TTY，当前按非 TTY 落到 json。
 - CLI 已改为原生 `cli.Command`（2026-12-26）。仍有的边缘差异：`--help -f yaml` 退出码与 cobra 不同；`-f=json` 依赖一处短 flag 改写。错误格式方面，`version --bogus -f yaml` 中 Go 在遇到未知 flag 时停止解析，输出 JSON；Blood 的 prescan 会看到后面的 `-f yaml`，输出 YAML。退出码相同。
 - Unix socket 连接关闭 TLS（`sslmode=disable`），因为 pkg/pg 会把 socket 路径当成 TLS server name。Unix socket 上的 TLS 未实现。
 - 工作目录取环境变量 `PWD`，因为包不能使用需要 FFI 的 `std.sys.cwd()`。

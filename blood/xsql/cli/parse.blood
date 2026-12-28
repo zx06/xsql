@@ -7,7 +7,7 @@ namespace xsql
 
 /// Global flags shared by every command (cobra persistent flags).
 @derive(cli.Command)
-struct GlobalOpts {
+priv struct GlobalOpts {
     @cli.Command(last_wins: true, value_name: "PATH", help: "Config file path (YAML); default: ./xsql.yaml or HOME/.config/xsql/xsql.yaml")
     config: Option<str>,
     @cli.Command(short: "p", last_wins: true, value_name: "NAME", help: "Profile name (config: profiles.<name>)")
@@ -19,7 +19,7 @@ struct GlobalOpts {
 }
 
 @derive(cli.Command)
-enum ProfileCmd {
+priv enum ProfileCmd {
     @cli.Command(root: true, help: "Manage profiles")
     Index {
         @cli.Command(positional: true)
@@ -38,7 +38,7 @@ enum ProfileCmd {
 }
 
 @derive(cli.Command)
-enum SchemaCmd {
+priv enum SchemaCmd {
     @cli.Command(root: true, help: "Database schema operations")
     Index {
         @cli.Command(positional: true)
@@ -62,7 +62,7 @@ enum SchemaCmd {
 }
 
 @derive(cli.Command)
-enum ConfigCmd {
+priv enum ConfigCmd {
     @cli.Command(root: true, help: "Manage configuration")
     Index {
         @cli.Command(positional: true)
@@ -83,7 +83,7 @@ enum ConfigCmd {
 }
 
 @derive(cli.Command)
-enum McpCmd {
+priv enum McpCmd {
     @cli.Command(root: true, help: "MCP (Model Context Protocol) server commands")
     Index {
         @cli.Command(positional: true)
@@ -105,7 +105,7 @@ enum McpCmd {
 }
 
 @derive(cli.Command)
-enum StatsCmd {
+priv enum StatsCmd {
     @cli.Command(root: true, help: "Show usage statistics")
     Summary {
         @cli.Command(help: "Output as JSON", default_missing: "true")
@@ -132,7 +132,7 @@ enum StatsCmd {
 }
 
 @derive(cli.Command)
-enum XsqlCmd {
+priv enum XsqlCmd {
     @cli.Command(help: "Execute a SQL query (read-only by default)")
     Query {
         @cli.Command(long: "unsafe-allow-write", help: "Allow writes when the profile also sets unsafe_allow_write: true", default_missing: "true")
@@ -231,7 +231,7 @@ enum XsqlCmd {
 
 @derive(cli.Command)
 @cli.Command(name: "xsql", about: "xsql - AI-friendly database CLI")
-struct XsqlCli {
+priv struct XsqlCli {
     global: GlobalOpts,
     cmd: XsqlCmd,
 }
@@ -412,7 +412,7 @@ pub fn parse_cli(argv: [str]) -> Cli {
                     }
                 }
             }
-            out.format = prescanned_format(args.clone())
+            out.format = prescanned_format(args)
             out.format_set = out.format != "auto"
             out.error = .Some(usage_error(first_line(u.message)))
             return out
@@ -535,10 +535,10 @@ pub fn parse_cli(argv: [str]) -> Cli {
         },
         .Spec { .. } => out.command = "spec",
         .Version { .. } => out.command = "version",
-        .Help { topic } => show_help(mut out, help_topic(topic.clone())),
+        .Help { topic } => show_help(mut out, help_topic(topic)),
         .Completion { rest } => {
             out.help = true
-            out.help_text = completion_text(rest.clone())
+            out.help_text = completion_text(rest)
         },
         .Proxy { .. } => out.command = "proxy",
         .Serve { .. } => out.command = "serve",

@@ -30,11 +30,11 @@ priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.
     loop {
         let n = try { std.sys.Net.recv_upto(fd, mut buf, 8192)? } catch { std.sys.IoError { .. } => return .None }
         if n == 0 { break }
-        let text = http_bytes_text(buf.clone())
+        let text = http_bytes_text(buf)
         if text.contains("\r\n\r\n") { break }
         if buf.len() > 1_000_000 { break }
     }
-    let text = http_bytes_text(buf.clone())
+    let text = http_bytes_text(buf)
     if !text.contains("\r\n\r\n") { return .None }
     let parts = std.text.splitn(text, "\r\n\r\n", 2)
     let head = parts[0].clone()
@@ -56,14 +56,25 @@ priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.
     while mut_body.len().to_i64() < length {
         let n = try { std.sys.Net.recv_upto(fd, mut buf, 8192)? } catch { std.sys.IoError { .. } => break }
         if n == 0 { break }
-        let all = http_bytes_text(buf.clone())
+        let all = http_bytes_text(buf)
         let again = std.text.splitn(all, "\r\n\r\n", 2)
         mut_body = if again.len() > 1 { again[1].clone() } else { "" }
     }
     .Some(HttpRequest { method: req_line[0].clone(), path: req_line[1].clone(), headers, body: mut_body })
 }
 
-priv fn http_response(status: str, content_type: str, extra: str, body: str) -> str {
+priv struct HttpReply {
+    priv status: str,
+    priv content_type: str = "",
+    priv extra: str = "",
+    priv body: str = "",
+}
+
+priv fn http_response(reply: HttpReply) -> str {
+    let status = reply.status
+    let content_type = reply.content_type
+    let extra = reply.extra
+    let body = reply.body
     let out = "HTTP/1.1 $status\r\n"
     if content_type != "" {
         out.push("Content-Type: $content_type\r\n")
@@ -121,44 +132,44 @@ pub fn serve_mcp_http(runtime: McpRuntime, addr: str, token: str) -> u8 needs { 
     let parsed = try { std.sys.SocketAddr.parse(addr)? } catch { std.Malformed { .. } => {
         let xe = new_error(.CfgInvalid, "invalid mcp http addr", [detail_str("addr", addr)])
         let rendered = render_error(.Json, xe)
-        let _ = try { std.sys.Stdio.write_out(rendered.stdout)? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Stdio.write_out(rendered.stdout)?; true } catch { std.sys.IoError { .. } => false }
         return xe.code.exit_code()
     } }
     let listener = try { std.sys.Net.listen(parsed, std.sys.ListenOptions { backlog: 16 })? } catch {
         std.sys.IoError { .. } => {
-            let _ = try { std.sys.Stdio.write_err_bytes("failed to listen on $addr\n")? } catch { std.sys.IoError { .. } => () }
+            std.sys.Stdio.eprintln("failed to listen on $addr")
             return 1
         }
     }
     let sessions: Vec<HttpSession> = []
     let next_id: u64 = 1
     loop {
-        if false { let _ = try { std.sys.Net.close(move listener)? } catch { std.sys.IoError { .. } => () }; break }
+        if false { let _ = try { std.sys.Net.close(move listener)?; true } catch { std.sys.IoError { .. } => false }; break }
         let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => continue }
         let req = read_http_request(conn)
         if req is .None {
-            let _ = try { std.sys.Net.close(move conn)? } catch { std.sys.IoError { .. } => () }
+            let _ = try { std.sys.Net.close(move conn)?; true } catch { std.sys.IoError { .. } => false }
             continue
         }
         let request = req ?? HttpRequest { method: "", path: "", headers: [], body: "" }
         let auth = std.text.trim(header_get(request.headers.view_of(), "authorization"))
         let response = ""
         if auth == "" {
-            response = http_response("401 Unauthorized", "text/plain; charset=utf-8", "", "authorization header is required\n")
+            response = http_response(HttpReply { status: "401 Unauthorized", content_type: "text/plain; charset=utf-8", extra: "", body: "authorization header is required\n" })
         } else if !auth.starts_with("Bearer ") {
-            response = http_response("401 Unauthorized", "text/plain; charset=utf-8", "", "unauthorized\n")
+            response = http_response(HttpReply { status: "401 Unauthorized", content_type: "text/plain; charset=utf-8", extra: "", body: "unauthorized\n" })
         } else if !constant_time_eq(auth[7..auth.len()].clone(), token) {
-            response = http_response("401 Unauthorized", "text/plain; charset=utf-8", "", "unauthorized\n")
+            response = http_response(HttpReply { status: "401 Unauthorized", content_type: "text/plain; charset=utf-8", extra: "", body: "unauthorized\n" })
         } else if request.method == "GET" {
-            response = http_response("405 Method Not Allowed", "text/plain; charset=utf-8", "Allow: POST, DELETE\r\n", "method not allowed\n")
+            response = http_response(HttpReply { status: "405 Method Not Allowed", content_type: "text/plain; charset=utf-8", extra: "Allow: POST, DELETE\r\n", body: "method not allowed\n" })
         } else if request.method == "DELETE" {
             let sid = header_get(request.headers.view_of(), "mcp-session-id")
             let kept: Vec<HttpSession> = []
             for s in sessions { if s.id != sid { kept.push(s.clone()) } }
             sessions = kept
-            response = http_response("200 OK", "", "", "")
+            response = http_response(HttpReply { status: "200 OK", content_type: "", extra: "", body: "" })
         } else if request.method != "POST" {
-            response = http_response("405 Method Not Allowed", "text/plain; charset=utf-8", "Allow: POST, DELETE\r\n", "method not allowed\n")
+            response = http_response(HttpReply { status: "405 Method Not Allowed", content_type: "text/plain; charset=utf-8", extra: "Allow: POST, DELETE\r\n", body: "method not allowed\n" })
         } else {
             let sid = header_get(request.headers.view_of(), "mcp-session-id")
             let index: Option<u64> = .None
@@ -169,9 +180,9 @@ pub fn serve_mcp_http(runtime: McpRuntime, addr: str, token: str) -> u8 needs { 
             }
             let created = false
             if index is .None {
-                match new_session(runtime.clone()) {
+                match new_session(runtime) {
                     .Err(message) => {
-                        response = http_response("500 Internal Server Error", "text/plain; charset=utf-8", "", message)
+                        response = http_response(HttpReply { status: "500 Internal Server Error", content_type: "text/plain; charset=utf-8", body: message })
                     },
                     .Ok(session) => {
                         let id = "blood-$next_id"
@@ -183,18 +194,18 @@ pub fn serve_mcp_http(runtime: McpRuntime, addr: str, token: str) -> u8 needs { 
                 }
             }
             if index is .Some(i) {
-                let (text, notification) = dispatch_http_body(runtime.clone(), mut sessions[i].session, request.body)
+                let (text, notification) = dispatch_http_body(runtime, mut sessions[i].session, request.body)
                 let created_id = sessions[i].id.clone()
                 if notification {
-                    response = http_response("202 Accepted", "", "", "")
+                    response = http_response(HttpReply { status: "202 Accepted", content_type: "", extra: "", body: "" })
                 } else {
                     let extra = if created { "Mcp-Session-Id: ${created_id}\r\n" } else { "" }
-                    response = http_response("200 OK", "application/json", extra, text)
+                    response = http_response(HttpReply { status: "200 OK", content_type: "application/json", extra, body: text })
                 }
             }
         }
-        let _ = try { std.sys.Net.send(conn, std.bytes.of_str(response).view_of())? } catch { std.sys.IoError { .. } => () }
-        let _ = try { std.sys.Net.close(move conn)? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Net.send(conn, std.bytes.of_str(response).view_of())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Net.close(move conn)?; true } catch { std.sys.IoError { .. } => false }
     }
     0
 }

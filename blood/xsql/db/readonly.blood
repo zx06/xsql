@@ -241,10 +241,9 @@ priv fn has_sequence(keywords: [str], seq: [str]) -> bool {
     if seq.len() == 0 || keywords.len() < seq.len() { return false }
     let last = keywords.len() - seq.len()
     for i in 0..=last {
-        let matched = true
-        for j in 0..seq.len() {
-            if keywords[i + j] != seq[j] { matched = false; break }
-        }
+        let matched = for j in 0..seq.len() {
+            if keywords[i + j] != seq[j] { break false }
+        } else { true }
         if matched { return true }
     }
     false
@@ -297,14 +296,12 @@ priv fn strip_leading(s: str) -> str {
         cur = std.text.trim_start(cur)
         if is_bom(cur, 0) { cur = cur[3..cur.len()].clone(); continue }
         if cur.starts_with("--") || cur.starts_with("#") {
-            let found = false
-            for i in 0..cur.len() {
+            let found = for i in 0..cur.len() {
                 if byte_at(cur, i) == 10 {
                     cur = cur[i+1..cur.len()].clone()
-                    found = true
-                    break
+                    break true
                 }
-            }
+            } else { false }
             if !found { return "" }
             continue
         }

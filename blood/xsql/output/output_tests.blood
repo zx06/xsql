@@ -1,0 +1,17 @@
+namespace xsql
+
+test "resolve_auto maps tty to table and non-tty to json" {
+    assert resolve_auto(.Auto, true) is .Table
+    assert resolve_auto(.Auto, false) is .Json
+    assert resolve_auto(.Yaml, true) is .Yaml
+    assert resolve_auto(.Csv, false) is .Csv
+}
+
+test "parse_format recognizes supported output formats" {
+    assert parse_format("json") is .Some(.Json)
+    assert parse_format("yaml") is .Some(.Yaml)
+    assert parse_format("table") is .Some(.Table)
+    assert parse_format("csv") is .Some(.Csv)
+    assert parse_format("auto") is .Some(.Auto)
+    assert parse_format("xml") is .None
+}

@@ -1,4 +1,5 @@
 Workspace {
+    toolchain: "0.0.23"
     members: ["xsql"]
     grants: [
         Grant { via: ["pg", "tls"], caps: [.Fs] }

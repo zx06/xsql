@@ -158,20 +158,19 @@ pub fn record_json(r: StatsRecord) -> Json {
     .Object(fields)
 }
 
-pub fn append_stats(path: str, record: StatsRecord) needs { std.sys.Fs } {
+pub fn append_stats(path: str, record: StatsRecord) -> bool needs { std.sys.Fs } {
     let existing = read_text_file(path)
     let body = if existing is .Ok(s) { s } else { "" }
     let dir = parent_dir(path)
     if dir != "" { let _ = ensure_dir(dir) }
     body.push(encode_json(record_json(record)))
     body.push("\n")
-    let _ = try { std.sys.write_text(path, body)? } catch { std.sys.IoError { .. } => () }
+    try { std.sys.write_text(path, body)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-pub fn reset_stats(path: str) needs { std.sys.Fs } {
-    if path_exists(path) {
-        let _ = try { std.sys.write_text(path, "")? } catch { std.sys.IoError { .. } => () }
-    }
+pub fn reset_stats(path: str) -> bool needs { std.sys.Fs } {
+    if !path_exists(path) { return true }
+    try { std.sys.write_text(path, "")?; true } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn attrs_key(attrs: [Attr]) -> str {

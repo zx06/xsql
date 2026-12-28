@@ -1,0 +1,22 @@
+namespace xsql
+
+test "select is accepted by the read-only checker" {
+    assert is_read_only_sql("select 1").ok
+}
+
+test "insert is rejected by the read-only checker" {
+    let verdict = is_read_only_sql("insert into users(name) values ('x')")
+    assert !verdict.ok
+    assert verdict.reason == "forbidden_start: INSERT"
+}
+
+test "multiple statements are rejected" {
+    let verdict = is_read_only_sql("select 1; select 2")
+    assert !verdict.ok
+    assert verdict.reason == "multiple_statements"
+}
+
+test "enforce_read_only allows writes only when explicitly authorized" {
+    assert enforce_read_only("delete from users", false) is .Some(_)
+    assert enforce_read_only("delete from users", true) is .None
+}

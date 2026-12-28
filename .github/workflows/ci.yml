@@ -279,3 +279,30 @@ jobs:
           name: binaries
           path: xsql-*
           retention-days: 7
+
+  blood:
+    name: Blood check, test, lint & build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Setup Blood
+        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.23
+        with:
+          working-directory: blood
+
+      - name: Blood check
+        run: blood check
+        working-directory: blood
+
+      - name: Blood test
+        run: blood test
+        working-directory: blood
+
+      - name: Blood lint
+        run: blood lint
+        working-directory: blood
+
+      - name: Blood build
+        run: blood build xsql.main -o xsql/xsql
+        working-directory: blood

@@ -159,7 +159,7 @@ priv fn pg_fail(err: pg.Error, connect: bool) -> XError {
     }
 }
 
-priv fn dial_stream(host: str, port: u16) -> pg.TcpTransport needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Clock } fails { XError } {
+priv fn dial_stream(host: str, port: u16) -> pg.TcpTransport needs { std.sys.Net, std.sys.Unix } fails { XError } {
     if host.starts_with("/") {
         let path = host.clone()
         path.push("/.s.PGSQL.")
@@ -234,11 +234,9 @@ priv fn result_to_query(results: Vec<pg.QueryResult>, max_rows: i64) -> QueryDat
     let columns: Vec<str> = []
     for f in result.fields { columns.push(f.name.clone()) }
     let rows: Vec<Vec<Json>> = []
-    let truncated = false
-    for row in result.rows {
+    let truncated = for row in result.rows {
         if max_rows > 0 && rows.len().to_i64() == max_rows {
-            truncated = true
-            break
+            break true
         }
         let cells: Vec<Json> = []
         for i in 0..row.len() {
@@ -246,7 +244,7 @@ priv fn result_to_query(results: Vec<pg.QueryResult>, max_rows: i64) -> QueryDat
             cells.push(convert_cell(oid, row[i].clone()))
         }
         rows.push(cells)
-    }
+    } else { false }
     QueryData { columns, rows, truncated, row_count: rows.len().to_i64(), max_rows: if truncated { max_rows } else { 0 } }
 }
 
@@ -279,7 +277,7 @@ pub fn run_query(req: DbRequest) -> QueryData needs { std.sys.Net, std.sys.Unix,
         }
     }
     if req.read_only {
-        let rolled = try { conn.simple_query("ROLLBACK")? } catch { err => [] }
+        let rolled = try { conn.simple_query("ROLLBACK")? } catch { pg.Error.Server(_) | pg.Error.Io(_) | pg.Error.Tls(_) | pg.Error.Codec(_) | pg.Error.Closed | pg.Error.Auth(_) | pg.Error.Config(_) | pg.Error.Protocol(_) | pg.Error.Unsupported(_) => [] }
         let _ = rolled
     }
     conn.close()

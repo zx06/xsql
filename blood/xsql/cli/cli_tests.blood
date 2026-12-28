@@ -1,21 +1,5 @@
 namespace xsql
 
-test "select is accepted by the read-only checker" {
-    assert is_read_only_sql("select 1").ok
-}
-
-test "insert is rejected by the read-only checker" {
-    let verdict = is_read_only_sql("insert into users(name) values ('x')")
-    assert !verdict.ok
-    assert verdict.reason == "forbidden_start: INSERT"
-}
-
-test "multiple statements are rejected" {
-    let verdict = is_read_only_sql("select 1; select 2")
-    assert !verdict.ok
-    assert verdict.reason == "multiple_statements"
-}
-
 test "version json matches the baseline envelope" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(QueryData { columns: [], rows: [], truncated: false, row_count: 0, max_rows: 0 }, SchemaDump { database: "", tables: [] }, .None) } {
         let out = run_cli(["version", "-f", "json"], false)
@@ -61,6 +45,18 @@ test "plaintext password is masked in profile show" {
         assert out.exit_code == 0
         assert out.stdout.contains("\"password\":\"***\"")
         assert !out.stdout.contains("xsqlpw")
+    }
+}
+
+test "auto format selects table on tty and json when non-tty" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(QueryData { columns: [], rows: [], truncated: false, row_count: 0, max_rows: 0 }, SchemaDump { database: "", tables: [] }, .None) } {
+        let non_tty = run_cli(["version"], false)
+        assert non_tty.exit_code == 0
+        assert non_tty.stdout.contains("\"ok\":true")
+        let tty = run_cli(["version"], true)
+        assert tty.exit_code == 0
+        assert !tty.stdout.contains("\"schema_version\":1")
+        assert tty.stdout.contains("\"version\": \"dev\"")
     }
 }
 
