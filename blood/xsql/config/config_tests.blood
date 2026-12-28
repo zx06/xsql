@@ -100,3 +100,115 @@ test "mask_secret preserves keyring references and masks plaintext" {
     assert mask_secret("keyring:dev/db_pw") == "keyring:dev/db_pw"
     assert mask_secret("hunter2") == "***"
 }
+
+test "emit_config round-trips tricky string values and ssh_proxies" {
+    let cfg = ConfigFile {
+        ssh_proxies: [
+            NamedProxy {
+                name: "bastion",
+                proxy: SshProxy {
+                    host: "10.0.0.1",
+                    port: 2222,
+                    user: "yes",
+                    identity_file: "~/.ssh/id_ed25519",
+                    passphrase: "123",
+                    known_hosts_file: "",
+                    skip_host_key: true,
+                },
+            },
+        ],
+        profiles: [
+            NamedProfile {
+                name: "dev",
+                profile: Profile {
+                    description: "a<b>c&d \"q\" 's' 中文",
+                    format: "yaml",
+                    db: "pg",
+                    dsn: "",
+                    host: "127.0.0.1",
+                    port: 55432,
+                    user: "no",
+                    password: "keyring:dev/db_password",
+                    database: "123",
+                    allow_plaintext: true,
+                    unsafe_allow_write: false,
+                    query_timeout: 30,
+                    schema_timeout: 60,
+                    max_rows: 500,
+                    ssh_proxy: "bastion",
+                    local_port: 15432,
+                },
+            },
+        ],
+        mcp: McpConfig {
+            transport: "streamable_http",
+            http: McpHttp { addr: "127.0.0.1:8787", auth_token: "tok:a&b", allow_plaintext_token: true },
+            max_rows: 200,
+            max_rows_limit: 2000,
+            max_response_bytes: 32768,
+        },
+        web: WebConfig {
+            http: WebHttp { addr: "127.0.0.1:8788", auth_token: "keyring:web/http_token", allow_plaintext_token: true },
+        },
+        stats: StatsConfig {
+            enabled: true,
+            log_sql: false,
+            file_path: "/tmp/stats.jsonl",
+            retention_days: 30,
+        },
+    }
+    let emitted = emit_config(cfg)
+    let reparsed = match parse_config_text(emitted) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; empty_config() },
+    }
+    let proxy = find_proxy(reparsed.ssh_proxies.view_of(), "bastion")
+    assert proxy is .Some(_)
+    if proxy is .Some(px) {
+        assert px.host == "10.0.0.1"
+        assert px.port == 2222
+        assert px.user == "yes"
+        assert px.passphrase == "123"
+        assert px.known_hosts_file == ""
+        assert px.skip_host_key
+    }
+    let prof = find_profile(reparsed.profiles.view_of(), "dev")
+    assert prof is .Some(_)
+    if prof is .Some(p) {
+        assert p.description == "a<b>c&d \"q\" 's' 中文"
+        assert p.user == "no"
+        assert p.password == "keyring:dev/db_password"
+        assert p.database == "123"
+        assert p.port == 55432
+        assert p.allow_plaintext
+        assert !p.unsafe_allow_write
+        assert p.ssh_proxy == "bastion"
+        assert p.local_port == 15432
+    }
+    assert reparsed.web.http.addr == "127.0.0.1:8788"
+    assert reparsed.web.http.auth_token == "keyring:web/http_token"
+    assert reparsed.web.http.allow_plaintext_token
+    assert reparsed.mcp.http.auth_token == "tok:a&b"
+    assert reparsed.stats.enabled
+    assert reparsed.stats.retention_days == 30
+}
+
+test "config init followed by config set round-trips cleanly" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(QueryData { columns: [], rows: [], truncated: false, row_count: 0, max_rows: 0 }, SchemaDump { database: "", tables: [] }, .None) } {
+        std.sys.Fs.make_dir_all("/work")?
+        let init_out = run_cli(["-f", "json", "config", "init", "--path", "/work/init.yaml"], false)
+        assert init_out.exit_code == 0
+        let set_out = run_cli(["--config", "/work/init.yaml", "-f", "json", "config", "set", "profile.local.password", "123"], false)
+        assert set_out.exit_code == 0
+        let set_out2 = run_cli(["--config", "/work/init.yaml", "-f", "json", "config", "set", "profile.local.description", "yes"], false)
+        assert set_out2.exit_code == 0
+        let loaded = load_config("/work/init.yaml", "/work", "/home/test")
+        assert loaded.error is .None
+        if find_profile(loaded.file.profiles.view_of(), "local") is .Some(p) {
+            assert p.password == "123"
+            assert p.description == "yes"
+        } else {
+            assert false
+        }
+    }
+}

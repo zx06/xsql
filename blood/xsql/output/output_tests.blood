@@ -15,3 +15,129 @@ test "parse_format recognizes supported output formats" {
     assert parse_format("auto") is .Some(.Auto)
     assert parse_format("xml") is .None
 }
+
+test "encode_json and encode_indent_json round-trip via parse_json_text" {
+    let sample = Json.Object([
+        json_field("null_val", .Null),
+        json_field("bool_t", .Bool(true)),
+        json_field("bool_f", .Bool(false)),
+        json_field("int_pos", .Int(42)),
+        json_field("int_neg", .Int(-999)),
+        json_field("float_v", .Float(3.5)),
+        json_field("empty", .Str("")),
+        json_field("tricky", .Str("a\"b\\c\nd\te<f>&g")),
+        json_field("unicode", .Str("中文🚀")),
+        json_field("yes_str", .Str("yes")),
+        json_field("num_str", .Str("123")),
+        json_field("arr", .Array([.Int(1), .Str("two"), .Null])),
+        json_field("nested", .Object([json_field("k", .Str("v"))])),
+    ])
+
+    let compact = encode_json(sample)
+    let line = encode_json_line(sample)
+    let pretty = encode_indent_json(sample)
+    assert line.ends_with("\n")
+    assert pretty.ends_with("\n")
+    assert pretty.contains("\n  ")
+
+    for encoded in [compact, line, pretty] {
+        let parsed = parse_json_text(encoded)?
+        let fields: Vec<JsonField> = match parsed { .Object(fs) => fs, _ => { assert false; [] } }
+        assert object_get(fields.view_of(), "null_val") is .Some(.Null)
+        assert object_get(fields.view_of(), "bool_t") is .Some(.Bool(true))
+        assert object_get(fields.view_of(), "bool_f") is .Some(.Bool(false))
+        assert object_get(fields.view_of(), "int_pos") is .Some(.Int(42))
+        assert object_get(fields.view_of(), "int_neg") is .Some(.Int(-999))
+        assert object_get(fields.view_of(), "empty") is .Some(.Str(""))
+        assert object_get(fields.view_of(), "tricky") is .Some(.Str("a\"b\\c\nd\te<f>&g"))
+        assert object_get(fields.view_of(), "unicode") is .Some(.Str("中文🚀"))
+        assert object_get(fields.view_of(), "yes_str") is .Some(.Str("yes"))
+        assert object_get(fields.view_of(), "num_str") is .Some(.Str("123"))
+        if object_get(fields.view_of(), "float_v") is .Some(.Float(fv)) {
+            assert fv == 3.5
+        } else {
+            assert false
+        }
+        if object_get(fields.view_of(), "arr") is .Some(.Array(items)) {
+            assert items.len() == 3
+            assert items[0] is .Int(1)
+            assert items[1] is .Str("two")
+            assert items[2] is .Null
+        } else {
+            assert false
+        }
+        if object_get(fields.view_of(), "nested") is .Some(.Object(nf)) {
+            assert object_get(nf.view_of(), "k") is .Some(.Str("v"))
+        } else {
+            assert false
+        }
+    }
+}
+
+test "encode_yaml round-trips tricky strings and types via yaml.parse" {
+    let sample = Json.Object([
+        json_field("s_yes", .Str("yes")),
+        json_field("s_no", .Str("no")),
+        json_field("s_true", .Str("true")),
+        json_field("s_false", .Str("false")),
+        json_field("s_null", .Str("null")),
+        json_field("s_tilde", .Str("~")),
+        json_field("s_num", .Str("123")),
+        json_field("s_neg", .Str("-42")),
+        json_field("s_float", .Str("3.14")),
+        json_field("s_empty", .Str("")),
+        json_field("s_quotes", .Str("a\"b'c")),
+        json_field("s_html", .Str("a<b>c&d")),
+        json_field("s_colon", .Str("keyring:web/http_token")),
+        json_field("s_multiline", .Str("line1\nline2")),
+        json_field("s_unicode", .Str("中文🚀")),
+        json_field("v_null", .Null),
+        json_field("v_bool_t", .Bool(true)),
+        json_field("v_bool_f", .Bool(false)),
+        json_field("v_int", .Int(123)),
+        json_field("v_float", .Float(2.5)),
+        json_field("v_arr", .Array([.Str("123"), .Int(123), .Str("yes"), .Bool(true), .Null])),
+        json_field("v_empty_arr", .Array([])),
+        json_field("v_empty_obj", .Object([])),
+    ])
+
+    let yml = encode_yaml(sample)
+    assert yml.ends_with("\n")
+    let doc = yaml.parse(yml)?
+    let root = match doc.root_id() { .Some(r) => r, .None => { assert false; return } }
+
+    let pairs: Vec<(str, str)> = [
+        ("s_yes", "yes"),
+        ("s_no", "no"),
+        ("s_true", "true"),
+        ("s_false", "false"),
+        ("s_null", "null"),
+        ("s_tilde", "~"),
+        ("s_num", "123"),
+        ("s_neg", "-42"),
+        ("s_float", "3.14"),
+        ("s_empty", ""),
+        ("s_quotes", "a\"b'c"),
+        ("s_html", "a<b>c&d"),
+        ("s_colon", "keyring:web/http_token"),
+        ("s_multiline", "line1\nline2"),
+        ("s_unicode", "中文🚀"),
+    ]
+    for (key, expected) in pairs {
+        if doc.get(root, key) is .Some(id) {
+            assert doc.as_str(id) is .Some(got) && got == expected
+        } else {
+            assert false
+        }
+    }
+
+    // Verify quoted strings do not coerce to numbers or booleans under YAML Core Schema
+    if doc.get(root, "s_num") is .Some(id) { assert doc.as_i64(id) is .None } else { assert false }
+    if doc.get(root, "s_true") is .Some(id) { assert doc.as_bool(id) is .None } else { assert false }
+    if doc.get(root, "v_bool_t") is .Some(id) { assert doc.as_bool(id) is .Some(true) } else { assert false }
+    if doc.get(root, "v_bool_f") is .Some(id) { assert doc.as_bool(id) is .Some(false) } else { assert false }
+    if doc.get(root, "v_int") is .Some(id) { assert doc.as_i64(id) is .Some(123) } else { assert false }
+    if doc.get(root, "v_float") is .Some(id) { assert doc.as_f64(id) is .Some(f) && f == 2.5 } else { assert false }
+    if doc.get(root, "v_empty_arr") is .Some(id) { assert doc.kind(id) is .Seq && doc.at(id, 0) is .None } else { assert false }
+    if doc.get(root, "v_empty_obj") is .Some(id) { assert doc.kind(id) is .Map && doc.pair_count(id) == 0 } else { assert false }
+}

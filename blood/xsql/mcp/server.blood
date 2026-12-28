@@ -82,13 +82,11 @@ priv fn sorted_profile_names(loaded: LoadedConfig) -> Vec<str> {
 }
 
 priv fn profile_enum_json(names: [str]) -> str {
-    let out = "["
-    for i in 0..names.len() {
-        if i > 0 { out.push(",") }
-        push_json_string(mut out, names[i])
+    let items = std.buf.new<std.json.Value>()
+    for name in names {
+        items.push(std.json.Value.Str { value: name.clone() })
     }
-    out.push("]")
-    out
+    std.json.encode(std.json.Value.List { items })
 }
 
 priv fn mcp_catalog(loaded: LoadedConfig) -> Result<mcp.Catalog, str> {

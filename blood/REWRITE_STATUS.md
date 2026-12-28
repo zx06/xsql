@@ -6,6 +6,25 @@
 - 2026-12-28：按 Blood 规范重构为 7 个能力子目录、拆分 `main.blood` 与 `*_tests.blood`、补齐 `workspace.blood`/`package.blood`/CI/xsql 配置与 `blood lint` 清零。未开 PR，未改 main。`/workspace/xsql-test` 仍在 `combined-pr85v2`。
 - 实现目录：`blood/`
 
+## 2026-12-28 切换原生 JSON/YAML 编码
+
+用户 2026-12-28 确认不要求与 Go 输出逐字节一致，以语义与行为一致为准，同意将手写 JSON/YAML 编码替换为 Blood 0.0.23 原生库。
+
+- **JSON 编码切换为原生 `std.json`**：
+  - `output/json_value.blood`：新增 `to_std_json`（使用 `std.json.object()`、`std.json.Value`），`encode_json` / `encode_json_line` 改为调用 `std.json.encode`；删除手写 `push_json`、`push_json_string`、`push_hex4`、`hex_digit`、`utf8_width`、`push_float`。`stats/store.blood` 写 JSONL 统计记录随之自动走原生 `std.json.encode`。
+  - `output/render.blood`：`encode_indent_json` 改为调用 `std.json.encode_pretty`，删除手写 `push_indent_json` 与 `indent`。
+  - `mcp/server.blood`：`profile_enum_json` 改为通过 `std.json.Value.List` + `std.json.encode` 生成，不再手写 JSON 数组与字符串转义。
+  - 保留内部有序 `Json` 类型与基于原生 `std.json.Cursor` 的 `output/json_parse.blood`。
+- **YAML 输出与配置回写切换为原生 `std.json.encode -> yaml.parse -> yaml.emit`**：
+  - `output/render.blood`：新增 `encode_yaml_value`，`encode_yaml` 改为走 `std.json.encode` → `yaml.parse` → `yaml.emit`；删除手写 `yaml_plain_ok`、`push_yaml_scalar`、`yaml_is_scalar`、`push_yaml_scalar_value`、`push_yaml`。
+  - `config/write.blood`：`emit_config` 改为用 `std.json.object()` 组装完整配置（含 `ssh_proxies`、`profiles`、`mcp`、`web.http`、`stats`）后调用 `encode_yaml_value`；删除手写 `yaml_quote`、`bool_text` 与字符串拼接逻辑。`config init` 仍写出带注释的静态模板 `CONFIG_TEMPLATE`。
+- **2026-12-28 原生 JSON/YAML 验证结果**：
+  - `blood check`：`ok: check`
+  - `blood test`：`33 passed, 0 failed`（新增 `output_tests.blood` 与 `config_tests.blood` 共 4 项往返测试，覆盖 compact/pretty JSON、YAML 特殊标量 `yes/no/true/false/null/~/123/-42/3.14/""/quotes/<>&/换行/中文`、`config init` + `config set` 与 `web.http` 字段保留）
+  - `blood lint`：`ok: 0 lint findings`
+  - `blood build xsql.main`：通过
+  - 本地 PostgreSQL `127.0.0.1:55432` 与 Go 基线对比：`profile list`、`profile show`、`query`（含特殊字符与类型）、`schema dump`、`stats`（JSON）、只读拒写（exit 4）、缺失 profile（exit 2）以及 `config init/set` 回写后由 Go 与 Blood 读取，解析结果与退出码均一致（注：`yaml.emit` 遵循 YAML 1.2.2，`yes/no` 不加引号，Go `gopkg.in/yaml.v3` 与 Blood `yaml.parse` 均按字符串读回，仅 YAML 1.1 解析器如 PyYAML 会将其视为布尔；`stats -f yaml` 中 Go 因 struct 缺 yaml tag 输出 `avgms`，Blood 输出 `avg_ms`，属既有差异）。
+
 ## 2026-12-28 目录规范重构与配置补齐
 
 - **目录与模块化重构**（遵循 `docs/style.md`，保持单一 `namespace xsql`，无多余子 `package.blood`，无 `util/misc/helpers/common`）：

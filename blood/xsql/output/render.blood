@@ -29,155 +29,20 @@ pub struct Rendered {
     pub stderr: str,
 }
 
-priv fn yaml_plain_ok(s: str) -> bool {
-    if s == "" { return false }
-    let lower = std.text.lower(s)
-    if lower == "true" || lower == "false" || lower == "null" || lower == "yes" || lower == "no" || lower == "on" || lower == "off" || lower == "~" { return false }
-    let numeric = try { let _ = std.text.parse_i64(s)?; true } catch { std.Overflow { .. } | std.Malformed { .. } => false }
-    if numeric { return false }
-    let b0 = std.text.byte(s, 0)
-    if b0 == ' ' || b0 == '\'' || b0 == '"' || b0 == '-' || b0 == '?' || b0 == ':' || b0 == '{' || b0 == '[' || b0 == '&' || b0 == '*' || b0 == '!' || b0 == '|' || b0 == '>' || b0 == '%' || b0 == '@' || b0 == '`' { return false }
-    for i in 0..s.len() {
-        let b = std.text.byte(s, i)
-        if b == '#' || b == '\n' || b == '\r' { return false }
-        if b == ':' && (i + 1 == s.len() || std.text.byte(s, i + 1) == ' ') { return false }
+pub fn encode_yaml_value(v: std.json.Value) -> str {
+    let json_text = std.json.encode(v)
+    let out = try {
+        let doc = yaml.parse(json_text)?
+        yaml.emit(doc)
+    } catch {
+        yaml.Error { .. } => json_text
     }
-    if s == "n" || s == "y" || s == "N" || s == "Y" { return false }
-    if std.text.byte(s, s.len() - 1) == ' ' { return false }
-    true
-}
-
-priv fn push_yaml_scalar(mut out: str, s: str) {
-    if yaml_plain_ok(s) {
-        out.push(s)
-        return
-    }
-    if s == "" {
-        out.push("\"\"")
-        return
-    }
-    // Prefer single quotes unless the string contains a single quote.
-    let has_single = false
-    let needs_double = false
-    for i in 0..s.len() {
-        let b = std.text.byte(s, i)
-        if b == '\'' { has_single = true }
-        if b < 32 { needs_double = true }
-    }
-    let lower = std.text.lower(s)
-    let numeric = try { let _ = std.text.parse_i64(s)?; true } catch { std.Overflow { .. } | std.Malformed { .. } => false }
-    if numeric || lower == "true" || lower == "false" || lower == "null" || s == "n" || s == "y" {
-        push_json_string(mut out, s)
-        return
-    }
-    if has_single || needs_double {
-        push_json_string(mut out, s)
-        return
-    }
-    out.push("'")
-    out.push(s)
-    out.push("'")
-}
-
-priv fn indent(mut out: str, n: u64) {
-    for _ in 0..n { out.push(" ") }
-}
-
-priv fn yaml_is_scalar(v: Json) -> bool {
-    match v {
-        .Array(_) | .Object(_) => false,
-        .Null | .Bool(_) | .Int(_) | .Float(_) | .Str(_) => true,
-    }
-}
-
-priv fn push_yaml_scalar_value(mut out: str, v: Json) {
-    match v {
-        .Null => out.push("null"),
-        .Bool(b) => out.push(if b { "true" } else { "false" }),
-        .Int(n) => out.push("$n"),
-        .Float(f) => out.push(std.text.show(f)),
-        .Str(s) => push_yaml_scalar(mut out, s),
-        .Array(_) | .Object(_) => (),
-    }
-}
-
-priv fn push_yaml(mut out: str, v: Json, level: u64) {
-    match v {
-        .Array(items) => {
-            if items.len() == 0 {
-                out.push("[]")
-                return
-            }
-            for item in items {
-                indent(mut out, level * 4)
-                out.push("- ")
-                if yaml_is_scalar(item) {
-                    push_yaml_scalar_value(mut out, item)
-                    out.push("\n")
-                } else if item is .Object(fields) {
-                    if fields.len() == 0 {
-                        out.push("{}")
-                        out.push("\n")
-                    } else {
-                        let first = true
-                        for f in fields {
-                            if !first {
-                                indent(mut out, level * 4 + 2)
-                            }
-                            first = false
-                            push_yaml_scalar(mut out, f.key)
-                            out.push(":")
-                            if yaml_is_scalar(f.value) {
-                                out.push(" ")
-                                push_yaml_scalar_value(mut out, f.value)
-                                out.push("\n")
-                            } else {
-                                out.push("\n")
-                                push_yaml(mut out, f.value, level + 1)
-                            }
-                        }
-                    }
-                } else {
-                    out.push("\n")
-                    push_yaml(mut out, item, level + 1)
-                }
-            }
-        },
-        .Object(fields) => {
-            if fields.len() == 0 {
-                out.push("{}")
-                out.push("\n")
-                return
-            }
-            for f in fields {
-                indent(mut out, level * 4)
-                push_yaml_scalar(mut out, f.key)
-                out.push(":")
-                if yaml_is_scalar(f.value) {
-                    out.push(" ")
-                    push_yaml_scalar_value(mut out, f.value)
-                    out.push("\n")
-                } else if f.value is .Array(items) && items.len() == 0 {
-                    out.push(" []\n")
-                } else if f.value is .Object(inner) && inner.len() == 0 {
-                    out.push(" {}\n")
-                } else {
-                    out.push("\n")
-                    push_yaml(mut out, f.value, level + 1)
-                }
-            }
-        },
-        .Null | .Bool(_) | .Int(_) | .Float(_) | .Str(_) => {
-            push_yaml_scalar_value(mut out, v)
-            out.push("\n")
-        },
-    }
+    if !out.ends_with("\n") { out.push("\n") }
+    out
 }
 
 pub fn encode_yaml(v: Json) -> str {
-    let out = ""
-    push_yaml(mut out, v, 0)
-    out
+    encode_yaml_value(to_std_json(v))
 }
 
 pub fn cell_text(v: Json) -> str {
@@ -292,41 +157,8 @@ pub fn csv_cell(v: Json) -> str {
     }
 }
 
-pub fn push_indent_json(mut out: str, v: Json, level: u64) {
-    match v {
-        .Object(fields) => {
-            if fields.len() == 0 { out.push("{"); out.push("}"); return }
-            out.push("{\n")
-            for i in 0..fields.len() {
-                indent(mut out, (level + 1) * 2)
-                push_json_string(mut out, fields[i].key)
-                out.push(": ")
-                push_indent_json(mut out, fields[i].value, level + 1)
-                if i + 1 < fields.len() { out.push(",") }
-                out.push("\n")
-            }
-            indent(mut out, level * 2)
-            out.push("}")
-        },
-        .Array(items) => {
-            if items.len() == 0 { out.push("[]"); return }
-            out.push("[\n")
-            for i in 0..items.len() {
-                indent(mut out, (level + 1) * 2)
-                push_indent_json(mut out, items[i], level + 1)
-                if i + 1 < items.len() { out.push(",") }
-                out.push("\n")
-            }
-            indent(mut out, level * 2)
-            out.push("]")
-        },
-        .Null | .Bool(_) | .Int(_) | .Float(_) | .Str(_) => push_json(mut out, v),
-    }
-}
-
 pub fn encode_indent_json(v: Json) -> str {
-    let out = ""
-    push_indent_json(mut out, v, 0)
-    out.push("\n")
+    let out = std.json.encode_pretty(to_std_json(v))
+    if !out.ends_with("\n") { out.push("\n") }
     out
 }

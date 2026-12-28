@@ -40,7 +40,7 @@ priv fn less_str(a: str, b: str) -> bool {
     a.len() < b.len()
 }
 
-/// Sort object keys the way encoding/json and yaml.v3 sort map keys.
+/// Sort object keys for deterministic output.
 pub fn sort_object_keys(mut fields: Vec<JsonField>) -> Vec<JsonField> {
     let n = fields.len()
     if n < 2 { return fields.clone() }
@@ -64,110 +64,32 @@ pub fn sorted_object(fields: Vec<JsonField>) -> Json {
     .Object(sort_object_keys(mut fields.clone()))
 }
 
-priv fn push_hex4(mut out: str, b: u8) {
-    out.push("\\u00")
-    let hi = b / 16
-    let lo = b % 16
-    out.push(hex_digit(hi))
-    out.push(hex_digit(lo))
-}
-
-priv fn hex_digit(n: u8) -> str {
-    match n {
-        0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4",
-        5 => "5", 6 => "6", 7 => "7", 8 => "8", 9 => "9",
-        10 => "a", 11 => "b", 12 => "c", 13 => "d", 14 => "e", _ => "f",
-    }
-}
-
-pub fn push_json_string(mut out: str, s: str) {
-    out.push("\"")
-    let i = 0
-    let n = s.len()
-    while i < n {
-        let b = std.text.byte(s, i)
-        if b == '"' {
-            out.push("\\\"")
-            i = i + 1
-        } else if b == '\\' {
-            out.push("\\\\")
-            i = i + 1
-        } else if b == 8 {
-            out.push("\\b")
-            i = i + 1
-        } else if b == 12 {
-            out.push("\\f")
-            i = i + 1
-        } else if b == 10 {
-            out.push("\\n")
-            i = i + 1
-        } else if b == 13 {
-            out.push("\\r")
-            i = i + 1
-        } else if b == 9 {
-            out.push("\\t")
-            i = i + 1
-        } else if b < 32 {
-            push_hex4(mut out, b)
-            i = i + 1
-        } else {
-            // copy one UTF-8 sequence
-            let width = utf8_width(b)
-            let end = if i + width > n { n } else { i + width }
-            out.push(s[i..end])
-            i = end
-        }
-    }
-    out.push("\"")
-}
-
-priv fn utf8_width(b: u8) -> u64 {
-    if b < 128 { return 1 }
-    if b < 224 { return 2 }
-    if b < 240 { return 3 }
-    4
-}
-
-priv fn push_float(mut out: str, v: f64) {
-    out.push(std.text.show(v))
-}
-
-pub fn push_json(mut out: str, value: Json) {
+pub fn to_std_json(value: Json) -> std.json.Value {
     match value {
-        .Null => out.push("null"),
-        .Bool(b) => out.push(if b { "true" } else { "false" }),
-        .Int(n) => out.push("$n"),
-        .Float(v) => push_float(mut out, v),
-        .Str(s) => push_json_string(mut out, s),
+        .Null => std.json.Value.Null,
+        .Bool(b) => std.json.Value.Bool { value: b },
+        .Int(n) => std.json.Value.from_i64(n),
+        .Float(v) => std.json.Value.from_f64(v),
+        .Str(s) => std.json.Value.Str { value: s.clone() },
         .Array(items) => {
-            out.push("[")
-            let first = true
+            let out = std.buf.new<std.json.Value>()
             for item in items {
-                if !first { out.push(",") }
-                first = false
-                push_json(mut out, item)
+                out.push(to_std_json(item))
             }
-            out.push("]")
+            std.json.Value.List { items: out }
         },
         .Object(fields) => {
-            out.push("{")
-            let first = true
+            let obj = std.json.object()
             for f in fields {
-                if !first { out.push(",") }
-                first = false
-                push_json_string(mut out, f.key)
-                out.push(":")
-                push_json(mut out, f.value)
+                obj.push(f.key, to_std_json(f.value))
             }
-            out.push("}")
+            obj.finish()
         },
     }
 }
 
 pub fn encode_json(value: Json) -> str {
-    let out = ""
-    push_json(mut out, value)
-    out
+    std.json.encode(to_std_json(value))
 }
 
 pub fn encode_json_line(value: Json) -> str {

@@ -1,114 +1,83 @@
-/// Config init and config set, writing the same YAML shape as the Go baseline.
+/// Config init and config set, emitting YAML via std.json.encode -> yaml.parse -> yaml.emit.
 namespace xsql
 
-priv fn yaml_quote(s: str) -> str {
-    if s == "" { return "\"\"" }
-    let lower = std.text.lower(s)
-    let plain = true
-    if lower == "true" || lower == "false" || lower == "null" || lower == "yes" || lower == "no" || lower == "on" || lower == "off" || lower == "~" {
-        plain = false
-    }
-    let numeric = try { let _ = std.text.parse_i64(s)?; true } catch { std.Overflow { .. } | std.Malformed { .. } => false }
-    if numeric { plain = false }
-    let b0 = std.text.byte(s, 0)
-    let blast = std.text.byte(s, s.len() - 1)
-    if b0 == ' ' || b0 == '\t' || blast == ' ' || blast == '\t' || b0 == '*' || b0 == '\'' || b0 == '"' || b0 == '-' || b0 == '?' || b0 == ':' || b0 == '{' || b0 == '[' || b0 == '&' || b0 == '!' || b0 == '|' || b0 == '>' || b0 == '%' || b0 == '@' || b0 == '`' {
-        plain = false
-    }
-    for i in 0..s.len() {
-        let b = std.text.byte(s, i)
-        if b == ':' || b == '#' || b == '\n' || b == '\r' || b == '\t' || b == '"' || b == '\\' || b == '{' || b == '}' || b == '[' || b == ']' || b == ',' {
-            plain = false
-        }
-    }
-    if plain { return s.clone() }
-    let out = "\""
-    for i in 0..s.len() {
-        let b = std.text.byte(s, i)
-        if b == '\\' { out.push("\\\\") }
-        else if b == '"' { out.push("\\\"") }
-        else if b == '\n' { out.push("\\n") }
-        else if b == '\r' { out.push("\\r") }
-        else if b == '\t' { out.push("\\t") }
-        else { out.push(s[i..i+1]) }
-    }
-    out.push("\"")
-    out
+priv fn proxy_to_std_json(p: SshProxy) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("host", std.json.Value.Str { value: p.host.clone() })
+    obj.push("port", std.json.Value.from_i64(p.port))
+    obj.push("user", std.json.Value.Str { value: p.user.clone() })
+    obj.push("identity_file", std.json.Value.Str { value: p.identity_file.clone() })
+    obj.push("passphrase", std.json.Value.Str { value: p.passphrase.clone() })
+    obj.push("known_hosts_file", std.json.Value.Str { value: p.known_hosts_file.clone() })
+    obj.push("skip_host_key", std.json.Value.Bool { value: p.skip_host_key })
+    obj.finish()
 }
 
-priv fn bool_text(b: bool) -> str { if b { "true" } else { "false" } }
+priv fn profile_to_std_json(p: Profile) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("description", std.json.Value.Str { value: p.description.clone() })
+    obj.push("format", std.json.Value.Str { value: p.format.clone() })
+    obj.push("db", std.json.Value.Str { value: p.db.clone() })
+    obj.push("dsn", std.json.Value.Str { value: p.dsn.clone() })
+    obj.push("host", std.json.Value.Str { value: p.host.clone() })
+    obj.push("port", std.json.Value.from_i64(p.port))
+    obj.push("user", std.json.Value.Str { value: p.user.clone() })
+    obj.push("password", std.json.Value.Str { value: p.password.clone() })
+    obj.push("database", std.json.Value.Str { value: p.database.clone() })
+    obj.push("allow_plaintext", std.json.Value.Bool { value: p.allow_plaintext })
+    obj.push("unsafe_allow_write", std.json.Value.Bool { value: p.unsafe_allow_write })
+    obj.push("query_timeout", std.json.Value.from_i64(p.query_timeout))
+    obj.push("schema_timeout", std.json.Value.from_i64(p.schema_timeout))
+    obj.push("max_rows", std.json.Value.from_i64(p.max_rows))
+    obj.push("ssh_proxy", std.json.Value.Str { value: p.ssh_proxy.clone() })
+    obj.push("local_port", std.json.Value.from_i64(p.local_port))
+    obj.finish()
+}
 
 pub fn emit_config(cfg: ConfigFile) -> str {
-    let out = ""
-    if cfg.ssh_proxies.len() == 0 {
-        out.push("ssh_proxies: {}\n")
-    } else {
-        out.push("ssh_proxies:\n")
-        let names = sorted_names_proxy(cfg.ssh_proxies)
-        for name in names {
-            if find_proxy(cfg.ssh_proxies.view_of(), name) is .Some(p) {
-                out.push("    ")
-                out.push(name)
-                out.push(":\n")
-                out.push("        host: "); out.push(yaml_quote(p.host)); out.push("\n")
-                out.push("        port: ${p.port}\n")
-                out.push("        user: "); out.push(yaml_quote(p.user)); out.push("\n")
-                out.push("        identity_file: "); out.push(yaml_quote(p.identity_file)); out.push("\n")
-                out.push("        passphrase: "); out.push(yaml_quote(p.passphrase)); out.push("\n")
-                out.push("        known_hosts_file: "); out.push(yaml_quote(p.known_hosts_file)); out.push("\n")
-                out.push("        skip_host_key: "); out.push(bool_text(p.skip_host_key)); out.push("\n")
-            }
+    let proxies = std.json.object()
+    for name in sorted_names_proxy(cfg.ssh_proxies) {
+        if find_proxy(cfg.ssh_proxies.view_of(), name) is .Some(p) {
+            proxies.push(name, proxy_to_std_json(p))
         }
     }
-    if cfg.profiles.len() == 0 {
-        out.push("profiles: {}\n")
-    } else {
-        out.push("profiles:\n")
-        let names = sorted_names_profile(cfg.profiles)
-        for name in names {
-            if find_profile(cfg.profiles.view_of(), name) is .Some(p) {
-                out.push("    ")
-                out.push(name)
-                out.push(":\n")
-                out.push("        description: "); out.push(yaml_quote(p.description)); out.push("\n")
-                out.push("        format: "); out.push(yaml_quote(p.format)); out.push("\n")
-                out.push("        db: "); out.push(yaml_quote(p.db)); out.push("\n")
-                out.push("        dsn: "); out.push(yaml_quote(p.dsn)); out.push("\n")
-                out.push("        host: "); out.push(yaml_quote(p.host)); out.push("\n")
-                out.push("        port: ${p.port}\n")
-                out.push("        user: "); out.push(yaml_quote(p.user)); out.push("\n")
-                out.push("        password: "); out.push(yaml_quote(p.password)); out.push("\n")
-                out.push("        database: "); out.push(yaml_quote(p.database)); out.push("\n")
-                out.push("        allow_plaintext: "); out.push(bool_text(p.allow_plaintext)); out.push("\n")
-                out.push("        unsafe_allow_write: "); out.push(bool_text(p.unsafe_allow_write)); out.push("\n")
-                out.push("        query_timeout: ${p.query_timeout}\n")
-                out.push("        schema_timeout: ${p.schema_timeout}\n")
-                out.push("        max_rows: ${p.max_rows}\n")
-                out.push("        ssh_proxy: "); out.push(yaml_quote(p.ssh_proxy)); out.push("\n")
-                out.push("        local_port: ${p.local_port}\n")
-            }
+    let profiles = std.json.object()
+    for name in sorted_names_profile(cfg.profiles) {
+        if find_profile(cfg.profiles.view_of(), name) is .Some(p) {
+            profiles.push(name, profile_to_std_json(p))
         }
     }
-    out.push("mcp:\n")
-    out.push("    transport: "); out.push(yaml_quote(cfg.mcp.transport)); out.push("\n")
-    out.push("    http:\n")
-    out.push("        addr: "); out.push(yaml_quote(cfg.mcp.http.addr)); out.push("\n")
-    out.push("        auth_token: "); out.push(yaml_quote(cfg.mcp.http.auth_token)); out.push("\n")
-    out.push("        allow_plaintext_token: "); out.push(bool_text(cfg.mcp.http.allow_plaintext_token)); out.push("\n")
-    out.push("    max_rows: ${cfg.mcp.max_rows}\n")
-    out.push("    max_rows_limit: ${cfg.mcp.max_rows_limit}\n")
-    out.push("    max_response_bytes: ${cfg.mcp.max_response_bytes}\n")
-    out.push("web:\n")
-    out.push("    http:\n")
-    out.push("        addr: "); out.push(yaml_quote(cfg.web.http.addr)); out.push("\n")
-    out.push("        auth_token: "); out.push(yaml_quote(cfg.web.http.auth_token)); out.push("\n")
-    out.push("        allow_plaintext_token: "); out.push(bool_text(cfg.web.http.allow_plaintext_token)); out.push("\n")
-    out.push("stats:\n")
-    out.push("    enabled: "); out.push(bool_text(cfg.stats.enabled)); out.push("\n")
-    out.push("    log_sql: "); out.push(bool_text(cfg.stats.log_sql)); out.push("\n")
-    out.push("    file_path: "); out.push(yaml_quote(cfg.stats.file_path)); out.push("\n")
-    out.push("    retention_days: ${cfg.stats.retention_days}\n")
-    out
+    let mcp_http = std.json.object()
+    mcp_http.push("addr", std.json.Value.Str { value: cfg.mcp.http.addr.clone() })
+    mcp_http.push("auth_token", std.json.Value.Str { value: cfg.mcp.http.auth_token.clone() })
+    mcp_http.push("allow_plaintext_token", std.json.Value.Bool { value: cfg.mcp.http.allow_plaintext_token })
+    let mcp_obj = std.json.object()
+    mcp_obj.push("transport", std.json.Value.Str { value: cfg.mcp.transport.clone() })
+    mcp_obj.push("http", mcp_http.finish())
+    mcp_obj.push("max_rows", std.json.Value.from_i64(cfg.mcp.max_rows))
+    mcp_obj.push("max_rows_limit", std.json.Value.from_i64(cfg.mcp.max_rows_limit))
+    mcp_obj.push("max_response_bytes", std.json.Value.from_i64(cfg.mcp.max_response_bytes))
+
+    let web_http = std.json.object()
+    web_http.push("addr", std.json.Value.Str { value: cfg.web.http.addr.clone() })
+    web_http.push("auth_token", std.json.Value.Str { value: cfg.web.http.auth_token.clone() })
+    web_http.push("allow_plaintext_token", std.json.Value.Bool { value: cfg.web.http.allow_plaintext_token })
+    let web_obj = std.json.object()
+    web_obj.push("http", web_http.finish())
+
+    let stats_obj = std.json.object()
+    stats_obj.push("enabled", std.json.Value.Bool { value: cfg.stats.enabled })
+    stats_obj.push("log_sql", std.json.Value.Bool { value: cfg.stats.log_sql })
+    stats_obj.push("file_path", std.json.Value.Str { value: cfg.stats.file_path.clone() })
+    stats_obj.push("retention_days", std.json.Value.from_i64(cfg.stats.retention_days))
+
+    let root = std.json.object()
+    root.push("ssh_proxies", proxies.finish())
+    root.push("profiles", profiles.finish())
+    root.push("mcp", mcp_obj.finish())
+    root.push("web", web_obj.finish())
+    root.push("stats", stats_obj.finish())
+    encode_yaml_value(root.finish())
 }
 
 priv fn less_text(a: str, b: str) -> bool {
