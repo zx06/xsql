@@ -1,22 +1,86 @@
 namespace xsql
 
-test "select is accepted by the read-only checker" {
+test "allowed read-only statements pass" {
     assert is_read_only_sql("select 1").ok
+    assert is_read_only_sql("  SELECT * FROM users WHERE id = 1;  ").ok
+    assert is_read_only_sql("SHOW TABLES").ok
+    assert is_read_only_sql("DESCRIBE users").ok
+    assert is_read_only_sql("DESC users").ok
+    assert is_read_only_sql("EXPLAIN SELECT * FROM users").ok
+    assert is_read_only_sql("TABLE users").ok
+    assert is_read_only_sql("VALUES (1, 'a'), (2, 'b')").ok
+    assert is_read_only_sql("WITH active AS (SELECT id FROM users) SELECT * FROM active").ok
+    assert is_read_only_sql("(SELECT 1)").ok
+    assert is_read_only_sql("(SELECT 1);").ok
+    assert !is_read_only_sql("(SELECT 1) extra").ok
+    assert is_read_only_sql("((SELECT 1))").ok
 }
 
-test "insert is rejected by the read-only checker" {
-    let verdict = is_read_only_sql("insert into users(name) values ('x')")
-    assert !verdict.ok
-    assert verdict.reason == "forbidden_start: INSERT"
+test "write and DDL statements are rejected" {
+    let cases = [
+        "insert into users(name) values ('x')",
+        "UPDATE users SET name = 'a'",
+        "DELETE FROM users WHERE id = 1",
+        "CREATE TABLE t (id int)",
+        "ALTER TABLE t ADD COLUMN c int",
+        "DROP TABLE t",
+        "TRUNCATE TABLE t",
+        "GRANT ALL ON t TO u",
+        "REVOKE ALL ON t FROM u",
+        "CALL my_proc()",
+        "DO $$$$ BEGIN PERFORM 1; END $$$$",
+        "COPY users TO '/tmp/x'",
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
+        "SET transaction_read_only = off",
+        "BEGIN READ WRITE",
+        "COMMIT",
+        "ROLLBACK",
+        "LOCK TABLE users",
+        "REPLACE INTO users VALUES (1)",
+    ]
+    for sql in cases {
+        assert !is_read_only_sql(sql).ok
+    }
 }
 
-test "multiple statements are rejected" {
-    let verdict = is_read_only_sql("select 1; select 2")
-    assert !verdict.ok
-    assert verdict.reason == "multiple_statements"
+test "side-effecting SELECT forms are rejected" {
+    assert !is_read_only_sql("SELECT * INTO new_tbl FROM users").ok
+    assert !is_read_only_sql("SELECT * FROM users INTO OUTFILE '/tmp/a'").ok
+    assert !is_read_only_sql("SELECT * FROM users INTO DUMPFILE '/tmp/a'").ok
+    assert !is_read_only_sql("SELECT * FROM users FOR SHARE").ok
+    assert !is_read_only_sql("SELECT * FROM users LOCK IN SHARE MODE").ok
+    assert !is_read_only_sql("SELECT * FROM users FOR UPDATE").ok
+    assert !is_read_only_sql("SELECT @a := 1").ok
+}
+
+test "CTE data-modifying statements are rejected" {
+    assert !is_read_only_sql("WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d").ok
+    assert !is_read_only_sql("WITH u AS (UPDATE users SET x = 1 RETURNING *) SELECT * FROM u").ok
+    assert !is_read_only_sql("WITH i AS (INSERT INTO users VALUES (1) RETURNING *) SELECT * FROM i").ok
+    assert !is_read_only_sql("WITH s AS (SELECT 1) DELETE FROM users").ok
+}
+
+test "comments, strings, dollar quotes, and multiple statements" {
+    assert is_read_only_sql("-- leading comment
+SELECT 'DELETE FROM users'").ok
+    assert is_read_only_sql("/* block comment */ SELECT $$$$DROP TABLE users; INSERT INTO x VALUES (1)$$$$").ok
+    assert is_read_only_sql("SELECT $$tag$$DELETE FROM users; UPDATE a SET b=1$$tag$$").ok
+    assert is_read_only_sql("SELECT 'it''s an INSERT'").ok
+    assert !is_read_only_sql("SELECT 1; SELECT 2").ok
+    assert !is_read_only_sql("SELECT 1; DROP TABLE users").ok
+    assert !is_read_only_sql("/* unclosed comment SELECT 1").ok
+    assert !is_read_only_sql("SELECT 'unclosed string").ok
+    assert !is_read_only_sql("   ").ok
+    assert !is_read_only_sql("-- only comment").ok
 }
 
 test "enforce_read_only allows writes only when explicitly authorized" {
     assert enforce_read_only("delete from users", false) is .Some(_)
     assert enforce_read_only("delete from users", true) is .None
+}
+
+test "UTF-8 string literals and identifiers do not trap" {
+    assert is_read_only_sql("SELECT '中文测试' AS 名称, '含''引号''中文' AS q").ok
+    assert is_read_only_sql("SELECT \"用户表\".\"姓名\" FROM \"用户表\"").ok
+    assert !is_read_only_sql("INSERT INTO \"用户表\" VALUES ('中文')").ok
 }

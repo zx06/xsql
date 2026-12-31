@@ -2,6 +2,7 @@
 namespace xsql
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    provide { crypto.Unaudited, tls.Unaudited } {
     provide { Database.Live } {
         let argv = std.os.args()
         let cli = parse_cli(argv.view_of())
@@ -17,5 +18,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
             let _ = try { std.sys.Stdio.write_err_bytes(outcome.stderr)?; true } catch { std.sys.IoError { .. } => false }
         }
         outcome.exit_code
+    }
     }
 }

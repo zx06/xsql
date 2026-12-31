@@ -141,3 +141,9 @@ test "encode_yaml round-trips tricky strings and types via yaml.parse" {
     if doc.get(root, "v_empty_arr") is .Some(id) { assert doc.kind(id) is .Seq && doc.at(id, 0) is .None } else { assert false }
     if doc.get(root, "v_empty_obj") is .Some(id) { assert doc.kind(id) is .Map && doc.pair_count(id) == 0 } else { assert false }
 }
+
+test "CSV escaping preserves multibyte UTF-8 with commas and quotes" {
+    assert csv_escape_public("你好,\"世界\"") == "\"你好,\"\"世界\"\"\""
+    let csv = render_csv_rows(["名称"], [["北京,\"朝阳\""]])
+    assert csv.contains("北京")
+}

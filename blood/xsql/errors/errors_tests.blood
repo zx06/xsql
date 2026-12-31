@@ -3,8 +3,45 @@ namespace xsql
 test "error codes map to stable names and exit codes" {
     assert Code.CfgInvalid.text() == "XSQL_CFG_INVALID"
     assert Code.CfgInvalid.exit_code() == 2
+    assert Code.SecretNotFound.text() == "XSQL_SECRET_NOT_FOUND"
+    assert Code.SecretNotFound.exit_code() == 2
+    assert Code.DBConnectFailed.text() == "XSQL_DB_CONNECT_FAILED"
+    assert Code.DBConnectFailed.exit_code() == 3
+    assert Code.DBAuthFailed.text() == "XSQL_DB_AUTH_FAILED"
+    assert Code.DBAuthFailed.exit_code() == 3
+    assert Code.DBDriverUnsupported.text() == "XSQL_DB_DRIVER_UNSUPPORTED"
+    assert Code.DBDriverUnsupported.exit_code() == 3
     assert Code.ROBlocked.text() == "XSQL_RO_BLOCKED"
     assert Code.ROBlocked.exit_code() == 4
+    assert Code.DBExecFailed.text() == "XSQL_DB_EXEC_FAILED"
+    assert Code.DBExecFailed.exit_code() == 5
     assert Code.Internal.text() == "XSQL_INTERNAL"
     assert Code.Internal.exit_code() == 10
+}
+
+test "pg SQLSTATE classification attaches category and guidance" {
+    let auth = wrap_pg_error(.DBConnectFailed, "failed to ping pg", [detail_str("dialect", "pg")], "28P01", "password authentication failed")
+    assert detail_lookup(auth.details.view_of(), "native_code") == .Some("28P01")
+    assert detail_lookup(auth.details.view_of(), "category") == .Some("auth_failed")
+
+    let missing_tbl = wrap_pg_error(.DBExecFailed, "query failed", [detail_str("dialect", "pg")], "42P01", "relation users does not exist")
+    assert detail_lookup(missing_tbl.details.view_of(), "category") == .Some("unknown_table")
+    assert detail_lookup(missing_tbl.details.view_of(), "hint") is .Some(_)
+
+    let missing_col = wrap_pg_error(.DBExecFailed, "query failed", [detail_str("dialect", "pg")], "42703", "column foo does not exist")
+    assert detail_lookup(missing_col.details.view_of(), "category") == .Some("unknown_column")
+
+    let ro = wrap_pg_error(.DBExecFailed, "query failed", [detail_str("dialect", "pg")], "25006", "cannot execute INSERT in a read-only transaction")
+    assert detail_lookup(ro.details.view_of(), "category") == .Some("read_only_violation")
+
+    let timeout = wrap_pg_error(.DBExecFailed, "query failed", [detail_str("dialect", "pg")], "57014", "canceling statement due to statement timeout")
+    assert detail_lookup(timeout.details.view_of(), "category") == .Some("timeout")
+}
+
+test "network errors classify refused and timeout" {
+    let refused = wrap_network_error(.DBConnectFailed, "failed to ping pg", [detail_str("dialect", "pg")], "connection refused", .Refused)
+    assert detail_lookup(refused.details.view_of(), "category") == .Some("connection")
+
+    let timed = wrap_network_error(.DBConnectFailed, "failed to ping pg", [detail_str("dialect", "pg")], "timed out", .Timeout)
+    assert detail_lookup(timed.details.view_of(), "category") == .Some("timeout")
 }

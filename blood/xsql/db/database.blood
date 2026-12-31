@@ -2,6 +2,7 @@
 namespace xsql
 
 pub struct DbRequest {
+    pub dsn: str = "",
     pub host: str,
     pub port: u16,
     pub user: str,
@@ -59,6 +60,7 @@ pub struct SchemaDump {
 }
 
 pub struct SchemaRequest {
+    pub dsn: str = "",
     pub host: str,
     pub port: u16,
     pub user: str,

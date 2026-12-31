@@ -4,7 +4,11 @@ namespace xsql
 pub fn resolve_secret(password: str, allow_plaintext: bool) -> Result<str, XError> {
     if password == "" { return .Ok("") }
     if password.starts_with("keyring:") {
-        return .Err(new_error(.SecretNotFound, "failed to read secret from keyring", [detail_str("service", "xsql"), detail_str("account", password[8..password.len()].clone())]))
+        let account = password[8..password.len()].clone()
+        if account == "" {
+            return .Err(new_error(.CfgInvalid, "invalid keyring reference: empty account", [detail_str("ref", "")]))
+        }
+        return .Err(new_error(.SecretNotFound, "failed to read secret from keyring", [detail_str("service", "xsql"), detail_str("account", account)]))
     }
     if allow_plaintext { return .Ok(password.clone()) }
     .Err(new_error(.CfgInvalid, "plaintext secret not allowed; use keyring: reference or enable --allow-plaintext", []))
@@ -305,6 +309,7 @@ pub fn handle_query(cli: Cli, resolved: Resolved, format: Format, err_fmt: Forma
     let timeout = resolve_timeout(resolved.profile.query_timeout, cli.query_timeout, cli.query_timeout_set, 30)
     let port = if resolved.profile.port < 0 || resolved.profile.port > 65535 { 5432u16 } else { resolved.profile.port.to_u16() }
     let req = DbRequest {
+        dsn: resolved.profile.dsn.clone(),
         host: resolved.profile.host.clone(),
         port,
         user: resolved.profile.user.clone(),
@@ -344,6 +349,7 @@ pub fn handle_schema(cli: Cli, resolved: Resolved, format: Format, err_fmt: Form
     let timeout = resolve_timeout(resolved.profile.schema_timeout, cli.schema_timeout, cli.schema_timeout_set, 60)
     let port = if resolved.profile.port < 0 || resolved.profile.port > 65535 { 5432u16 } else { resolved.profile.port.to_u16() }
     let req = SchemaRequest {
+        dsn: resolved.profile.dsn.clone(),
         host: resolved.profile.host.clone(),
         port,
         user: resolved.profile.user.clone(),

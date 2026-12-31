@@ -209,9 +209,17 @@ pub fn csv_escape_public(s: str) -> str {
     }
     if !quote { return s.clone() }
     let out = "\""
-    for i in 0..s.len() {
-        if std.text.byte(s, i) == '"' { out.push("\"\"") } else { out.push(s[i..i+1]) }
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if std.text.byte(s, i) == '"' {
+            if i > seg { out.push(s[seg..i]) }
+            out.push("\"\"")
+            seg = i + 1
+        }
+        i = i + 1
     }
+    if seg < s.len() { out.push(s[seg..s.len()]) }
     out.push("\"")
     out
 }

@@ -1,0 +1,65 @@
+/// Unit tests for PostgreSQL DSN parsing, quoting, pattern escaping, and cell conversion.
+namespace xsql
+
+test "build_pg_config parses postgres URI DSN and merges statement_timeout" {
+    let cfg = try {
+        build_pg_config("postgres://xsql:pw%231@127.0.0.1:55432/mydb?sslmode=disable&application_name=xsql-test", "", 5432u16, "", "", "", 15)?
+    } catch { _ => { assert(false); return } }
+    assert(cfg.host == "127.0.0.1")
+    assert(cfg.port == 55432u16)
+    assert(cfg.user == "xsql")
+    assert(cfg.password == "pw#1")
+    assert(cfg.database == "mydb")
+    assert(cfg.sslmode == pg.SslMode.Disable)
+    assert(cfg.application_name == "xsql-test")
+    assert(cfg.options == "-c statement_timeout=15000")
+}
+
+test "build_pg_config parses libpq key-value DSN with quotes and escapes" {
+    let dsn = "host=127.0.0.1 port=55432 user=xsql password='a\\'b\\\\c' dbname=appdb sslmode=require options='-c search_path=public'"
+    let cfg = try {
+        build_pg_config(dsn, "", 5432u16, "", "", "", 10)?
+    } catch { _ => { assert(false); return } }
+    assert(cfg.host == "127.0.0.1")
+    assert(cfg.port == 55432u16)
+    assert(cfg.user == "xsql")
+    assert(cfg.password == "a'b\\c")
+    assert(cfg.database == "appdb")
+    assert(cfg.sslmode == pg.SslMode.Require)
+    assert(cfg.options == "-c search_path=public -c statement_timeout=10000")
+}
+
+test "build_pg_config rejects invalid DSN" {
+    let bad = try {
+        let _ = build_pg_config("host=127.0.0.1 port=99999 user=xsql", "", 5432u16, "", "", "", 0)?
+        false
+    } catch { xe => xe.code is .CfgInvalid }
+    assert(bad)
+
+    let unclosed = try {
+        let _ = build_pg_config("host=127.0.0.1 user='unclosed", "", 5432u16, "", "", "", 0)?
+        false
+    } catch { xe => xe.code is .CfgInvalid }
+    assert(unclosed)
+}
+
+test "sql_quote and like_pattern preserve UTF-8 safely" {
+    assert(sql_quote("用户'表") == "'用户''表'")
+    assert(like_pattern("订单_*%?\\表") == "订单\\_%\\%_\\\\表")
+}
+
+test "pg_time_to_rfc3339 handles infinity and standard timestamps" {
+    assert(pg_time_to_rfc3339("infinity", true, true) == "infinity")
+    assert(pg_time_to_rfc3339("-infinity", false, true) == "-infinity")
+    assert(pg_time_to_rfc3339("2026-12-31", true, true) == "2026-12-31T00:00:00Z")
+    assert(pg_time_to_rfc3339("2026-12-31 12:34:56.500+08", false, false) == "2026-12-31T12:34:56.5+08:00")
+}
+
+test "convert_cell keeps non-finite floats JSON-safe" {
+    let nan = convert_cell(701u32, .Some(std.bytes.of_str("NaN")))
+    assert(encode_json(nan) == "\"NaN\"")
+    let inf = convert_cell(701u32, .Some(std.bytes.of_str("-Infinity")))
+    assert(encode_json(inf) == "\"-Infinity\"")
+    let ok = convert_cell(701u32, .Some(std.bytes.of_str("3.5")))
+    assert(encode_json(ok) == "3.5")
+}

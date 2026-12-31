@@ -1,6 +1,10 @@
 /// Streamable HTTP transport for the MCP server.
 namespace xsql
 
+priv const MAX_HTTP_HEADER_BYTES: u64 = 65_536
+priv const MAX_HTTP_BODY_BYTES: u64 = 4_194_304
+priv const MAX_HTTP_SESSIONS: u64 = 256
+
 priv struct HttpSession {
     id: str,
     session: mcp.Session,
@@ -11,6 +15,13 @@ priv struct HttpRequest {
     path: str,
     headers: Vec<(str, str)>,
     body: str,
+}
+
+priv enum ReadHttp {
+    Ok(HttpRequest),
+    BadRequest,
+    TooLarge,
+    Eof,
 }
 
 priv fn header_get(headers: [(str, str)], name: str) -> str {
@@ -25,20 +36,26 @@ priv fn http_bytes_text(b: std.bytes.Bytes) -> str {
     std.bytes.to_str(b.view_of()) ?? ""
 }
 
-priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.Net } {
-    let buf = std.bytes.Bytes.new()
-    loop {
-        let n = try { std.sys.Net.recv_upto(fd, mut buf, 8192)? } catch { std.sys.IoError { .. } => return .None }
-        if n == 0 { break }
-        let text = http_bytes_text(buf)
-        if text.contains("\r\n\r\n") { break }
-        if buf.len() > 1_000_000 { break }
+priv fn find_header_end(raw: [u8]) -> Option<u64> {
+    if raw.len() < 4 { return .None }
+    let i: u64 = 0
+    while i + 3 < raw.len() {
+        if raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10 {
+            return .Some(i + 4)
+        }
+        i = i + 1
     }
-    let text = http_bytes_text(buf)
-    if !text.contains("\r\n\r\n") { return .None }
-    let parts = std.text.splitn(text, "\r\n\r\n", 2)
-    let head = parts[0].clone()
-    let mut_body = if parts.len() > 1 { parts[1].clone() } else { "" }
+    .None
+}
+
+priv fn slice_bytes_utf8(raw: [u8], start: u64, end: u64) -> Option<str> {
+    if start > end || end > raw.len() { return .None }
+    let copy: Vec<u8> = []
+    for i in start..end { copy.push(raw[i]) }
+    try { .Some(std.bytes.to_str(copy.view_of())?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn parse_http_head(head: str) -> Option<(str, str, Vec<(str, str)>)> {
     let lines = std.text.split(head, "\r\n")
     if lines.len() == 0 { return .None }
     let req_line = std.text.split(lines[0], " ")
@@ -51,16 +68,56 @@ priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.
             headers.push((std.text.trim(kv[0]), std.text.trim(kv[1])))
         }
     }
+    .Some((req_line[0].clone(), req_line[1].clone(), headers))
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> ReadHttp needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let body_start: Option<u64> = .None
+    loop {
+        if find_header_end(buf.view_of()) is .Some(pos) {
+            body_start = .Some(pos)
+            break
+        }
+        if buf.len() > MAX_HTTP_HEADER_BYTES { return .TooLarge }
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 8192)? } catch { std.sys.IoError { .. } => return .Eof }
+        if n == 0 { break }
+    }
+    let start = match body_start {
+        .Some(pos) => pos,
+        .None => return if buf.len() == 0 { .Eof } else { .BadRequest },
+    }
+    if start > MAX_HTTP_HEADER_BYTES { return .TooLarge }
+    let head = match slice_bytes_utf8(buf.view_of(), 0, start - 4) {
+        .Some(h) => h,
+        .None => return .BadRequest,
+    }
+    let (method, path, headers) = match parse_http_head(head) {
+        .Some(v) => v,
+        .None => return .BadRequest,
+    }
     let length_text = header_get(headers.view_of(), "content-length")
-    let length = if length_text == "" { 0 } else { try { std.text.parse_i64(length_text)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 } }
-    while mut_body.len().to_i64() < length {
+    let length: u64 = 0
+    if length_text != "" {
+        let parsed = try { std.text.parse_i64(length_text)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .BadRequest
+        }
+        if parsed < 0 { return .BadRequest }
+        if parsed.to_u64() > MAX_HTTP_BODY_BYTES { return .TooLarge }
+        length = parsed.to_u64()
+    }
+    let needed = start + length
+    while buf.len() < needed {
         let n = try { std.sys.Net.recv_upto(fd, mut buf, 8192)? } catch { std.sys.IoError { .. } => break }
         if n == 0 { break }
-        let all = http_bytes_text(buf)
-        let again = std.text.splitn(all, "\r\n\r\n", 2)
-        mut_body = if again.len() > 1 { again[1].clone() } else { "" }
+        if buf.len() > needed + 65_536 { break }
     }
-    .Some(HttpRequest { method: req_line[0].clone(), path: req_line[1].clone(), headers, body: mut_body })
+    if buf.len() < needed { return .BadRequest }
+    let body = match slice_bytes_utf8(buf.view_of(), start, needed) {
+        .Some(s) => s,
+        .None => return .BadRequest,
+    }
+    .Ok(HttpRequest { method, path, headers, body })
 }
 
 priv struct HttpReply {
@@ -128,6 +185,13 @@ priv fn dispatch_http_body(runtime: McpRuntime, mut session: mcp.Session, body: 
     (text, is_notification)
 }
 
+priv fn evict_oldest_if_full(mut sessions: Vec<HttpSession>) -> Vec<HttpSession> {
+    if sessions.len() < MAX_HTTP_SESSIONS { return sessions.clone() }
+    let kept: Vec<HttpSession> = []
+    for i in 1..sessions.len() { kept.push(sessions[i].clone()) }
+    kept
+}
+
 pub fn serve_mcp_http(runtime: McpRuntime, addr: str, token: str) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, Database } {
     let parsed = try { std.sys.SocketAddr.parse(addr)? } catch { std.Malformed { .. } => {
         let xe = new_error(.CfgInvalid, "invalid mcp http addr", [detail_str("addr", addr)])
@@ -146,12 +210,25 @@ pub fn serve_mcp_http(runtime: McpRuntime, addr: str, token: str) -> u8 needs { 
     loop {
         if false { let _ = try { std.sys.Net.close(move listener)?; true } catch { std.sys.IoError { .. } => false }; break }
         let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => continue }
-        let req = read_http_request(conn)
-        if req is .None {
-            let _ = try { std.sys.Net.close(move conn)?; true } catch { std.sys.IoError { .. } => false }
-            continue
+        let request = match read_http_request(conn) {
+            .Ok(r) => r,
+            .Eof => {
+                let _ = try { std.sys.Net.close(move conn)?; true } catch { std.sys.IoError { .. } => false }
+                continue
+            },
+            .BadRequest => {
+                let bad = http_response(HttpReply { status: "400 Bad Request", content_type: "text/plain; charset=utf-8", body: "bad request\n" })
+                let _ = try { std.sys.Net.send(conn, std.bytes.of_str(bad).view_of())?; true } catch { std.sys.IoError { .. } => false }
+                let _ = try { std.sys.Net.close(move conn)?; true } catch { std.sys.IoError { .. } => false }
+                continue
+            },
+            .TooLarge => {
+                let big = http_response(HttpReply { status: "413 Payload Too Large", content_type: "text/plain; charset=utf-8", body: "payload too large\n" })
+                let _ = try { std.sys.Net.send(conn, std.bytes.of_str(big).view_of())?; true } catch { std.sys.IoError { .. } => false }
+                let _ = try { std.sys.Net.close(move conn)?; true } catch { std.sys.IoError { .. } => false }
+                continue
+            },
         }
-        let request = req ?? HttpRequest { method: "", path: "", headers: [], body: "" }
         let auth = std.text.trim(header_get(request.headers.view_of(), "authorization"))
         let response = ""
         if auth == "" {
@@ -178,29 +255,34 @@ pub fn serve_mcp_http(runtime: McpRuntime, addr: str, token: str) -> u8 needs { 
                     if sessions[i].id == sid { index = .Some(i) }
                 }
             }
-            let created = false
-            if index is .None {
-                match new_session(runtime) {
-                    .Err(message) => {
-                        response = http_response(HttpReply { status: "500 Internal Server Error", content_type: "text/plain; charset=utf-8", body: message })
-                    },
-                    .Ok(session) => {
-                        let id = "blood-$next_id"
-                        next_id = next_id + 1
-                        sessions.push(HttpSession { id, session })
-                        index = .Some(sessions.len() - 1)
-                        created = true
-                    },
+            if sid != "" && index is .None {
+                response = http_response(HttpReply { status: "404 Not Found", content_type: "text/plain; charset=utf-8", extra: "", body: "session not found\n" })
+            } else {
+                let created = false
+                if index is .None {
+                    match new_session(runtime) {
+                        .Err(message) => {
+                            response = http_response(HttpReply { status: "500 Internal Server Error", content_type: "text/plain; charset=utf-8", body: message })
+                        },
+                        .Ok(session) => {
+                            sessions = evict_oldest_if_full(mut sessions)
+                            let id = "blood-$next_id"
+                            next_id = next_id + 1
+                            sessions.push(HttpSession { id, session })
+                            index = .Some(sessions.len() - 1)
+                            created = true
+                        },
+                    }
                 }
-            }
-            if index is .Some(i) {
-                let (text, notification) = dispatch_http_body(runtime, mut sessions[i].session, request.body)
-                let created_id = sessions[i].id.clone()
-                if notification {
-                    response = http_response(HttpReply { status: "202 Accepted", content_type: "", extra: "", body: "" })
-                } else {
-                    let extra = if created { "Mcp-Session-Id: ${created_id}\r\n" } else { "" }
-                    response = http_response(HttpReply { status: "200 OK", content_type: "application/json", extra, body: text })
+                if index is .Some(i) {
+                    let (text, notification) = dispatch_http_body(runtime, mut sessions[i].session, request.body)
+                    let created_id = sessions[i].id.clone()
+                    if notification {
+                        response = http_response(HttpReply { status: "202 Accepted", content_type: "", extra: "", body: "" })
+                    } else {
+                        let extra = if created { "Mcp-Session-Id: ${created_id}\r\n" } else { "" }
+                        response = http_response(HttpReply { status: "200 OK", content_type: "application/json", extra, body: text })
+                    }
                 }
             }
         }

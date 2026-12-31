@@ -216,26 +216,17 @@ priv fn mcp_query_payload(data: QueryData, clamped: bool, requested: i64, limit:
         }
     }
     let has_max_rows = false
-    for f in out { if f.key == "max_rows" { has_max_rows = true } }
+    let has_clamped_meta = false
+    for f in out {
+        if f.key == "max_rows" { has_max_rows = true }
+        if f.key == "max_rows_requested" { has_clamped_meta = true }
+    }
     if !has_max_rows && data.max_rows != 0 {
         out.push(json_field("max_rows", .Int(data.max_rows)))
     }
-    if clamped && !data.truncated {
-        // clamped metadata is only attached when present on result; Go sets it regardless of truncation
-        let inserted = false
-        let rebuilt: Vec<JsonField> = []
-        for f in out {
-            rebuilt.push(f.clone())
-            if f.key == "row_count" || (f.key == "rows" && !inserted) {
-                // place after max_rows if present, else after row_count/rows
-            }
-        }
-        let has_max = false
-        for f in out { if f.key == "max_rows" { has_max = true } }
-        if !has_max {
-            out.push(json_field("max_rows_requested", .Int(requested)))
-            out.push(json_field("max_rows_limit", .Int(limit)))
-        }
+    if clamped && !has_clamped_meta {
+        out.push(json_field("max_rows_requested", .Int(requested)))
+        out.push(json_field("max_rows_limit", .Int(limit)))
     }
     if data.truncated {
         let why = if reason == "" { "max_rows" } else { reason.clone() }
@@ -326,6 +317,7 @@ pub fn handle_mcp_tool(runtime: McpRuntime, name: str, arguments_raw: str) -> To
         }
         let timeout = if profile.query_timeout > 0 { profile.query_timeout } else { 30 }
         let req = DbRequest {
+            dsn: profile.dsn.clone(),
             host: profile.host.clone(),
             port,
             user: profile.user.clone(),
@@ -369,6 +361,7 @@ pub fn handle_mcp_tool(runtime: McpRuntime, name: str, arguments_raw: str) -> To
         let include_system = if name == "schema_describe_table" { false } else { json_bool_field(args, "include_system") }
         let timeout = if profile.schema_timeout > 0 { profile.schema_timeout } else { 60 }
         let req = SchemaRequest {
+            dsn: profile.dsn.clone(),
             host: profile.host.clone(),
             port,
             user: profile.user.clone(),

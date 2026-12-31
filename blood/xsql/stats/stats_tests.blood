@@ -7,7 +7,7 @@ test "parse_attrs lets CLI override ENV and validate_attrs checks keys" {
     assert validate_attrs(bad.view_of()) is .Some(_)
 }
 
-test "append_stats, load_stats, and reset_stats work on MemFs" {
+test "append_stats, load_stats, and reset_stats work on MemFs and skip corrupt lines" {
     provide { std.sys.MemFs } {
         let p = "/tmp/stats.jsonl"
         let rec = StatsRecord {
@@ -21,6 +21,12 @@ test "append_stats, load_stats, and reset_stats work on MemFs" {
             attrs: [],
         }
         assert append_stats(p, rec)
+        // Corrupt line should be skipped without failing load_stats
+        let existing = std.sys.Fs.read_text(p)?
+        let with_corrupt = existing
+        with_corrupt.push("{not valid json}
+")
+        std.sys.Fs.write(p, std.bytes.of_str(with_corrupt))?
         let loaded = load_stats(p)
         assert loaded.len() == 1
         assert loaded[0].profile == "dev"
@@ -28,4 +34,28 @@ test "append_stats, load_stats, and reset_stats work on MemFs" {
         assert reset_stats(p)
         assert load_stats(p).len() == 0
     }
+}
+
+test "aggregate_stats sorts deterministically by cmd, profile, attrs" {
+    let records: Vec<StatsRecord> = [
+        StatsRecord { ts: "2026-12-31T10:00:00+08:00", cmd: "schema", profile: "prod", ok: true, duration_ms: 40, error_code: "", sql: "", attrs: [] },
+        StatsRecord { ts: "2026-12-31T10:00:01+08:00", cmd: "query", profile: "prod", ok: true, duration_ms: 20, error_code: "", sql: "select 1", attrs: [] },
+        StatsRecord { ts: "2026-12-31T10:00:02+08:00", cmd: "query", profile: "dev", ok: true, duration_ms: 10, error_code: "", sql: "select 1", attrs: [] },
+        StatsRecord { ts: "2026-12-31T10:00:03+08:00", cmd: "query", profile: "dev", ok: false, duration_ms: 30, error_code: "XSQL_DB_EXEC_FAILED", sql: "select bad", attrs: [] },
+    ]
+    let agg = aggregate_stats(records.view_of(), "")
+    assert agg.len() == 3
+    assert agg[0].cmd == "query"
+    assert agg[0].profile == "dev"
+    assert agg[0].ok == 1
+    assert agg[0].fail == 1
+    assert agg[0].avg_ms == 20
+    assert agg[1].cmd == "query"
+    assert agg[1].profile == "prod"
+    assert agg[2].cmd == "schema"
+    assert agg[2].profile == "prod"
+
+    let only_dev = aggregate_stats(records.view_of(), "dev")
+    assert only_dev.len() == 1
+    assert only_dev[0].profile == "dev"
 }

@@ -55,16 +55,26 @@ priv struct Scan {
     priv closed: bool,
 }
 
+priv fn utf8_char_len(b: u8) -> u64 {
+    if b < 0x80 { return 1 }
+    if b < 0xE0 { return 2 }
+    if b < 0xF0 { return 3 }
+    4
+}
+
 priv fn parse_quoted(sql: str, start: u64, quote: u8) -> Scan {
     let i = start + 1
+    let seg = i
     let n = sql.len()
     let result = ""
     while i < n {
         let b = byte_at(sql, i)
         if b == quote {
+            if i > seg { result.push(sql[seg..i]) }
             if i + 1 < n && byte_at(sql, i + 1) == quote {
                 result.push(sql[i..i+1])
                 i = i + 2
+                seg = i
                 continue
             }
             return Scan { text: result, next: i + 1, closed: true }
@@ -72,14 +82,16 @@ priv fn parse_quoted(sql: str, start: u64, quote: u8) -> Scan {
         if quote != '`' && b == '\\' && i + 1 < n {
             let next = byte_at(sql, i + 1)
             if next == quote || next == '\\' {
+                if i > seg { result.push(sql[seg..i]) }
                 result.push(sql[i+1..i+2])
                 i = i + 2
+                seg = i
                 continue
             }
         }
-        result.push(sql[i..i+1])
         i = i + 1
     }
+    if seg < n { result.push(sql[seg..n]) }
     Scan { text: result, next: i, closed: false }
 }
 
@@ -204,8 +216,10 @@ priv fn tokenize(sql: str) -> Tokens {
             tokens.push(Tok { kind: .Operator, value: sql[start..i].clone() })
             continue
         }
-        tokens.push(Tok { kind: .Unknown, value: sql[i..i+1].clone() })
-        i = i + 1
+        let step = utf8_char_len(b)
+        let end = if i + step <= n { i + step } else { n }
+        tokens.push(Tok { kind: .Unknown, value: sql[i..end].clone() })
+        i = end
     }
     Tokens { items: tokens, error: "" }
 }

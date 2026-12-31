@@ -1,0 +1,161 @@
+/// Unit tests for MCP tool dispatch, write authorization, row/byte limits, and HTTP framing.
+namespace xsql
+
+priv fn test_mcp_runtime(unsafe_allow_write: bool) -> McpRuntime {
+    let ro = Profile {
+        description: "read-only pg",
+        db: "pg",
+        host: "127.0.0.1",
+        port: 55432,
+        user: "xsql",
+        password: "secret",
+        database: "postgres",
+        allow_plaintext: true,
+        unsafe_allow_write: false,
+    }
+    let rw = Profile {
+        description: "read-write pg",
+        db: "pg",
+        dsn: "postgres://xsql:secret@127.0.0.1:55432/postgres?sslmode=disable",
+        allow_plaintext: true,
+        unsafe_allow_write: true,
+    }
+    let file = ConfigFile {
+        profiles: [
+            NamedProfile { name: "dev", profile: ro },
+            NamedProfile { name: "rw", profile: rw },
+        ],
+        mcp: McpConfig {
+            max_rows: 100,
+            max_rows_limit: 200,
+            max_response_bytes: 512,
+        },
+    }
+    McpRuntime {
+        loaded: LoadedConfig { path: "/tmp/xsql.yaml", file, error: .None },
+        unsafe_allow_write,
+        attrs: [],
+    }
+}
+
+priv fn sample_schema() -> SchemaDump {
+    SchemaDump {
+        database: "postgres",
+        tables: [
+            SchemaTable {
+                schema: "public",
+                name: "users",
+                comment: "user table",
+                columns: [
+                    SchemaColumn { name: "id", col_type: "integer", nullable: false, default_value: "", comment: "pk", primary_key: true },
+                    SchemaColumn { name: "name", col_type: "text", nullable: false, default_value: "", comment: "", primary_key: false },
+                ],
+                indexes: [],
+                foreign_keys: [],
+            },
+        ],
+    }
+}
+
+test "mcp profile_list and profile_show mask secrets" {
+    let rt = test_mcp_runtime(false)
+    let fake_q = QueryData { columns: ["id"], rows: [[.Int(1)]], truncated: false, row_count: 1, max_rows: 0 }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(move fake_q, sample_schema(), .None) } {
+        let list_reply = handle_mcp_tool(rt, "profile_list", "{}")
+        assert !list_reply.is_error
+        assert list_reply.text.contains("\"dev\"")
+        assert list_reply.text.contains("\"rw\"")
+
+        let show_reply = handle_mcp_tool(rt, "profile_show", "{\"name\":\"rw\"}")
+        assert !show_reply.is_error
+        assert show_reply.text.contains("\"dsn\"") && show_reply.text.contains("***")
+        assert !show_reply.text.contains("secret")
+
+        let missing = handle_mcp_tool(rt, "profile_show", "{\"name\":\"nope\"}")
+        assert missing.is_error
+        assert missing.text.contains("XSQL_CFG_INVALID")
+    }
+}
+
+test "mcp query enforces dual write authorization and clamps max_rows" {
+    let fake_q = QueryData { columns: ["ok"], rows: [[.Int(1)]], truncated: false, row_count: 1, max_rows: 0 }
+    // Runtime false + profile true -> blocked
+    let rt_ro = test_mcp_runtime(false)
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(fake_q.clone(), sample_schema(), .None) } {
+        let blocked = handle_mcp_tool(rt_ro, "query", "{\"profile\":\"rw\",\"sql\":\"DELETE FROM users\"}")
+        assert blocked.is_error
+        assert blocked.text.contains("XSQL_RO_BLOCKED")
+    }
+    // Runtime true + profile false -> blocked
+    let rt_rw = test_mcp_runtime(true)
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(fake_q.clone(), sample_schema(), .None) } {
+        let blocked2 = handle_mcp_tool(rt_rw, "query", "{\"profile\":\"dev\",\"sql\":\"DELETE FROM users\"}")
+        assert blocked2.is_error
+        assert blocked2.text.contains("XSQL_RO_BLOCKED")
+
+        // Runtime true + profile true -> allowed
+        let allowed = handle_mcp_tool(rt_rw, "query", "{\"profile\":\"rw\",\"sql\":\"DELETE FROM users\"}")
+        assert !allowed.is_error
+
+        // Negative max_rows -> CfgInvalid
+        let neg = handle_mcp_tool(rt_rw, "query", "{\"profile\":\"dev\",\"sql\":\"SELECT 1\",\"max_rows\":-1}")
+        assert neg.is_error
+        assert neg.text.contains("XSQL_CFG_INVALID")
+
+        // Requested > ceiling (200) -> clamped metadata present
+        let clamped = handle_mcp_tool(rt_rw, "query", "{\"profile\":\"dev\",\"sql\":\"SELECT 1\",\"max_rows\":500}")
+        assert !clamped.is_error
+        assert clamped.text.contains("max_rows_requested") && clamped.text.contains("500")
+        assert clamped.text.contains("max_rows_limit") && clamped.text.contains("200")
+    }
+}
+
+test "mcp query trims rows to max_response_bytes" {
+    let big_rows: Vec<Vec<Json>> = []
+    for i in 0..20 {
+        big_rows.push([.Int(i.to_i64()), .Str("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")])
+    }
+    let fake_q = QueryData { columns: ["id", "pad"], rows: big_rows, truncated: false, row_count: 20, max_rows: 0 }
+    let rt = test_mcp_runtime(false)
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(move fake_q, sample_schema(), .None) } {
+        let reply = handle_mcp_tool(rt, "query", "{\"profile\":\"dev\",\"sql\":\"SELECT id, pad FROM t\"}")
+        assert !reply.is_error
+        assert reply.text.contains("truncated") && reply.text.contains("true")
+        assert reply.text.contains("max_response_bytes")
+    }
+}
+
+test "mcp schema tools list, describe, and report missing table" {
+    let fake_q = QueryData { columns: [], rows: [], truncated: false, row_count: 0, max_rows: 0 }
+    let rt = test_mcp_runtime(false)
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Database.Fake(move fake_q, sample_schema(), .None) } {
+        let listed = handle_mcp_tool(rt, "schema_list_tables", "{\"profile\":\"dev\"}")
+        assert !listed.is_error
+        assert listed.text.contains("\"users\"")
+
+        let desc = handle_mcp_tool(rt, "schema_describe_table", "{\"profile\":\"dev\",\"table\":\"users\"}")
+        assert !desc.is_error
+        assert desc.text.contains("\"user table\"")
+
+        let missing = handle_mcp_tool(rt, "schema_describe_table", "{\"profile\":\"dev\",\"table\":\"missing\"}")
+        assert missing.is_error
+        assert missing.text.contains("table_not_found")
+
+        let unknown = handle_mcp_tool(rt, "no_such_tool", "{}")
+        assert unknown.is_error
+        assert unknown.text.contains("unknown tool")
+    }
+}
+
+test "http framing helpers handle multibyte UTF-8 and constant_time_eq" {
+    let raw_str = "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 12\r\n\r\n{\"q\":\"你好\"}"
+    let raw = std.bytes.of_str(raw_str)
+    let pos = find_header_end(raw.view_of())
+    assert pos is .Some(_)
+    let start = pos ?? 0
+    let body = slice_bytes_utf8(raw.view_of(), start, raw.len())
+    assert body == .Some("{\"q\":\"你好\"}")
+    assert constant_time_eq("secret-token", "secret-token")
+    assert !constant_time_eq("secret-token", "secret-tokeN")
+    assert !constant_time_eq("short", "longer")
+}

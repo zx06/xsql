@@ -1,4 +1,4 @@
-/// Live PostgreSQL access over pkg/pg, including IPv6 and Unix-socket dials.
+/// Live PostgreSQL access over pkg/pg, including URI/KV DSNs, IPv6, and Unix-socket dials.
 namespace xsql
 
 priv fn bytes_text(bytes: [u8]) -> str {
@@ -21,7 +21,7 @@ priv fn hex_val(b: u8) -> Option<u8> {
     .None
 }
 
-priv fn decode_bytea(text: str) -> Vec<u8> {
+pub fn decode_bytea(text: str) -> Vec<u8> {
     let out: Vec<u8> = []
     if text.starts_with("\\x") {
         let i: u64 = 2
@@ -46,7 +46,7 @@ priv fn trim_frac(s: str) -> str {
 
 priv fn format_offset(off: str) -> str {
     if off == "" { return "" }
-    if off.len() == 3 { 
+    if off.len() == 3 {
         let o = off.clone()
         o.push(":00")
         return o
@@ -61,6 +61,10 @@ priv fn format_offset(off: str) -> str {
 }
 
 priv fn pg_time_to_rfc3339(text: str, date_only: bool, assume_utc: bool) -> str {
+    let lower = std.text.lower(std.text.trim(text))
+    if lower == "infinity" || lower == "-infinity" || text.len() < 10 {
+        return text.clone()
+    }
     if date_only {
         let out = text.clone()
         out.push("T00:00:00Z")
@@ -97,7 +101,12 @@ priv fn pg_time_to_rfc3339(text: str, date_only: bool, assume_utc: bool) -> str 
     out
 }
 
-priv fn convert_cell(oid: u32, cell: Option<Vec<u8>>) -> Json {
+priv fn is_non_finite_float_text(text: str) -> bool {
+    let lower = std.text.lower(std.text.trim(text))
+    lower == "nan" || lower == "infinity" || lower == "-infinity" || lower == "inf" || lower == "-inf"
+}
+
+pub fn convert_cell(oid: u32, cell: Option<Vec<u8>>) -> Json {
     if cell is .None { return .Null }
     let text = cell_bytes(cell) ?? ""
     if oid == 16 {
@@ -108,6 +117,7 @@ priv fn convert_cell(oid: u32, cell: Option<Vec<u8>>) -> Json {
         return .Int(n)
     }
     if oid == 700 || oid == 701 {
+        if is_non_finite_float_text(text) { return .Str(text) }
         let n = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => return .Str(text) }
         return .Float(n)
     }
@@ -127,11 +137,19 @@ priv fn convert_cell(oid: u32, cell: Option<Vec<u8>>) -> Json {
     .Str(text)
 }
 
-priv fn sql_quote(s: str) -> str {
+pub fn sql_quote(s: str) -> str {
     let out = "'"
-    for i in 0..s.len() {
-        if std.text.byte(s, i) == '\'' { out.push("''") } else { out.push(s[i..i+1]) }
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if std.text.byte(s, i) == '\'' {
+            if i > seg { out.push(s[seg..i]) }
+            out.push("''")
+            seg = i + 1
+        }
+        i = i + 1
     }
+    if seg < s.len() { out.push(s[seg..s.len()]) }
     out.push("'")
     out
 }
@@ -159,6 +177,184 @@ priv fn pg_fail(err: pg.Error, connect: bool) -> XError {
     }
 }
 
+priv fn parse_sslmode_str(val: str) -> pg.SslMode fails { XError } {
+    let lower = std.text.lower(std.text.trim(val))
+    if lower == "disable" { return pg.SslMode.Disable }
+    if lower == "prefer" { return pg.SslMode.Prefer }
+    if lower == "require" { return pg.SslMode.Require }
+    if lower == "verify-full" { return pg.SslMode.VerifyFull }
+    if lower == "verify-ca" {
+        fail new_error(.CfgInvalid, "sslmode=verify-ca is unsupported; use verify-full", [detail_str("sslmode", val)])
+    }
+    fail new_error(.CfgInvalid, "unsupported sslmode", [detail_str("sslmode", val)])
+}
+
+priv fn is_kv_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn parse_kv_dsn(dsn: str) -> Vec<(str, str)> fails { XError } {
+    let pairs: Vec<(str, str)> = []
+    let n = dsn.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_kv_space(std.text.byte(dsn, i)) { i = i + 1 }
+        if i >= n { break }
+        let kstart = i
+        while i < n && !is_kv_space(std.text.byte(dsn, i)) && std.text.byte(dsn, i) != '=' {
+            i = i + 1
+        }
+        let key = dsn[kstart..i].clone()
+        while i < n && is_kv_space(std.text.byte(dsn, i)) { i = i + 1 }
+        if key == "" || i >= n || std.text.byte(dsn, i) != '=' {
+            fail new_error(.CfgInvalid, "invalid pg dsn", [detail_str("reason", "expected key=value")])
+        }
+        i = i + 1
+        while i < n && is_kv_space(std.text.byte(dsn, i)) { i = i + 1 }
+        let val = ""
+        if i < n && std.text.byte(dsn, i) == '\'' {
+            i = i + 1
+            let closed = false
+            let seg = i
+            while i < n {
+                let b = std.text.byte(dsn, i)
+                if b == '\\' && i + 1 < n {
+                    if i > seg { val.push(dsn[seg..i]) }
+                    i = i + 1
+                    seg = i
+                    i = i + 1
+                    continue
+                }
+                if b == '\'' {
+                    if i > seg { val.push(dsn[seg..i]) }
+                    i = i + 1
+                    closed = true
+                    break
+                }
+                i = i + 1
+            }
+            if !closed {
+                fail new_error(.CfgInvalid, "invalid pg dsn", [detail_str("reason", "unclosed quote")])
+            }
+        } else {
+            let vstart = i
+            while i < n && !is_kv_space(std.text.byte(dsn, i)) {
+                i = i + 1
+            }
+            val = dsn[vstart..i].clone()
+        }
+        pairs.push((key, val))
+    }
+    pairs
+}
+
+priv fn append_statement_timeout(options: str, timeout_seconds: i64) -> str {
+    if timeout_seconds <= 0 { return options.clone() }
+    if options.contains("statement_timeout") { return options.clone() }
+    let ms = timeout_seconds * 1000
+    let st = "-c statement_timeout=$ms"
+    if std.text.trim(options) == "" { return st }
+    let out = options.clone()
+    out.push(" ")
+    out.push(st)
+    out
+}
+
+pub fn build_pg_config(dsn: str, host: str, port: u16, user: str, password: str, database: str, timeout_seconds: i64) -> pg.Config fails { XError } {
+    let trimmed = std.text.trim(dsn)
+    if trimmed != "" {
+        let lower = std.text.lower(trimmed)
+        if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
+            let cfg = try { pg.Config.from_url(trimmed)? } catch {
+                err => fail pg_fail(err, true)
+            }
+            if cfg.host.starts_with("/") && !lower.contains("sslmode=") {
+                cfg.sslmode = pg.SslMode.Disable
+            }
+            cfg.options = append_statement_timeout(cfg.options, timeout_seconds)
+            return cfg
+        }
+        let pairs = parse_kv_dsn(trimmed)?
+        let h = ""
+        let p: u16 = 5432u16
+        let u = ""
+        let pw = ""
+        let db = ""
+        let sslmode: pg.SslMode = pg.SslMode.Prefer
+        let sslmode_set = false
+        let app_name = ""
+        let opts = ""
+        let connect_timeout_ms: u64 = 10_000u64
+        for kv in pairs {
+            let k = std.text.lower(kv.0)
+            let v = kv.1.clone()
+            if k == "host" {
+                h = v
+            } else if k == "port" {
+                let parsed = try { std.text.parse_i64(v)? } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail new_error(.CfgInvalid, "invalid pg dsn port", [detail_str("port", v)])
+                }
+                if parsed <= 0 || parsed > 65535 {
+                    fail new_error(.CfgInvalid, "invalid pg dsn port", [detail_str("port", v)])
+                }
+                p = parsed.to_u16()
+            } else if k == "user" {
+                u = v
+            } else if k == "password" {
+                pw = v
+            } else if k == "dbname" || k == "database" {
+                db = v
+            } else if k == "sslmode" {
+                sslmode = parse_sslmode_str(v)?
+                sslmode_set = true
+            } else if k == "application_name" {
+                app_name = v
+            } else if k == "options" {
+                opts = v
+            } else if k == "connect_timeout" {
+                let secs = try { std.text.parse_i64(v)? } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail new_error(.CfgInvalid, "invalid connect_timeout in pg dsn", [detail_str("connect_timeout", v)])
+                }
+                if secs < 0 {
+                    fail new_error(.CfgInvalid, "invalid connect_timeout in pg dsn", [detail_str("connect_timeout", v)])
+                }
+                connect_timeout_ms = secs.to_u64() * 1000u64
+            } else {
+                fail new_error(.CfgInvalid, "unsupported pg dsn parameter", [detail_str("parameter", kv.0)])
+            }
+        }
+        if db == "" { db = u.clone() }
+        if h.starts_with("/") && !sslmode_set {
+            sslmode = pg.SslMode.Disable
+        }
+        let cfg = pg.Config {
+            host: h,
+            port: p,
+            user: u,
+            password: pw,
+            database: db,
+            sslmode,
+            application_name: app_name,
+            options: append_statement_timeout(opts, timeout_seconds),
+            connect_timeout_ms,
+        }
+        let _ = try { pg.validate_config(cfg)? } catch {
+            err => fail pg_fail(err, true)
+        }
+        return cfg
+    }
+    let cfg = pg.Config {
+        host: host.clone(),
+        port,
+        user: user.clone(),
+        password: password.clone(),
+        database: database.clone(),
+        sslmode: if host.starts_with("/") { pg.SslMode.Disable } else { pg.SslMode.Prefer },
+        options: append_statement_timeout("", timeout_seconds),
+    }
+    cfg
+}
+
 priv fn dial_stream(host: str, port: u16) -> pg.TcpTransport needs { std.sys.Net, std.sys.Unix } fails { XError } {
     if host.starts_with("/") {
         let path = host.clone()
@@ -178,30 +374,13 @@ priv fn dial_stream(host: str, port: u16) -> pg.TcpTransport needs { std.sys.Net
         }
         return pg.TcpTransport.new(move fd)
     }
-    let cfg = pg.Config { host: host.clone(), port, user: "x", database: "x" }
-    let _ = cfg
-    // IPv4 and hostnames use pkg/pg dial via connect(); caller handles that path.
     fail new_error(.Internal, "internal dial path", [])
 }
 
-pub fn open_pg(host: str, port: u16, user: str, password: str, database: str, timeout_seconds: i64) -> pg.Conn needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { XError } {
-    let options = ""
-    if timeout_seconds > 0 {
-        options = "-c statement_timeout="
-        let ms = timeout_seconds * 1000
-        options.push("$ms")
-    }
-    let cfg = pg.Config {
-        host: host.clone(),
-        port,
-        user: user.clone(),
-        password: password.clone(),
-        database: database.clone(),
-        sslmode: if host.starts_with("/") { pg.SslMode.Disable } else { pg.SslMode.Prefer },
-        options,
-    }
-    if host.starts_with("/") || host.contains(":") {
-        let stream = dial_stream(host, port)?
+pub fn open_pg(dsn: str, host: str, port: u16, user: str, password: str, database: str, timeout_seconds: i64) -> pg.Conn needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { XError } {
+    let cfg = build_pg_config(dsn, host, port, user, password, database, timeout_seconds)?
+    if cfg.host.starts_with("/") || cfg.host.contains(":") {
+        let stream = dial_stream(cfg.host, cfg.port)?
         let conn = try { pg.connect_with_stream(cfg, move stream)? } catch {
             err => fail pg_fail(err, true)
         }
@@ -248,8 +427,8 @@ priv fn result_to_query(results: Vec<pg.QueryResult>, max_rows: i64) -> QueryDat
     QueryData { columns, rows, truncated, row_count: rows.len().to_i64(), max_rows: if truncated { max_rows } else { 0 } }
 }
 
-pub fn run_query(req: DbRequest) -> QueryData needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { XError } {
-    let conn = open_pg(req.host, req.port, req.user, req.password, req.database, req.timeout_seconds)?
+pub fn run_query(req: DbRequest) -> QueryData needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { XError } {
+    let conn = open_pg(req.dsn, req.host, req.port, req.user, req.password, req.database, req.timeout_seconds)?
     if req.read_only {
         let began = try { conn.simple_query("BEGIN READ ONLY")? } catch {
             err => {
@@ -284,21 +463,29 @@ pub fn run_query(req: DbRequest) -> QueryData needs { std.sys.Net, std.sys.Unix,
     result_to_query(results, req.max_rows)
 }
 
-priv fn like_pattern(pattern: str) -> str {
+pub fn like_pattern(pattern: str) -> str {
     let out = ""
-    for i in 0..pattern.len() {
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < pattern.len() {
         let b = std.text.byte(pattern, i)
         if b == '\\' || b == '%' || b == '_' {
+            if i > seg { out.push(pattern[seg..i]) }
             out.push("\\")
             out.push(pattern[i..i+1])
+            seg = i + 1
         } else if b == '*' {
+            if i > seg { out.push(pattern[seg..i]) }
             out.push("%")
+            seg = i + 1
         } else if b == '?' {
+            if i > seg { out.push(pattern[seg..i]) }
             out.push("_")
-        } else {
-            out.push(pattern[i..i+1])
+            seg = i + 1
         }
+        i = i + 1
     }
+    if seg < pattern.len() { out.push(pattern[seg..pattern.len()]) }
     out
 }
 
@@ -312,7 +499,7 @@ priv fn bool_at(row: [Option<Vec<u8>>], i: u64) -> bool {
     t == "t" || t == "true"
 }
 
-priv fn query_rows(mut conn: pg.Conn, sql: str) -> Vec<Vec<Option<Vec<u8>>>> needs { std.sys.Net, std.sys.Poll } fails { XError } {
+priv fn query_rows(mut conn: pg.Conn, sql: str) -> Vec<Vec<Option<Vec<u8>>>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { XError } {
     let results = try { conn.simple_query(sql)? } catch {
         err => fail pg_fail(err, false)
     }
@@ -322,8 +509,8 @@ priv fn query_rows(mut conn: pg.Conn, sql: str) -> Vec<Vec<Option<Vec<u8>>>> nee
     []
 }
 
-pub fn run_schema(req: SchemaRequest) -> SchemaDump needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { XError } {
-    let conn = open_pg(req.host, req.port, req.user, req.password, req.database, req.timeout_seconds)?
+pub fn run_schema(req: SchemaRequest) -> SchemaDump needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { XError } {
+    let conn = open_pg(req.dsn, req.host, req.port, req.user, req.password, req.database, req.timeout_seconds)?
     let db_rows = query_rows(mut conn, "SELECT current_database()") catch {
         err => { conn.close(); fail err }
     }
@@ -338,6 +525,10 @@ pub fn run_schema(req: SchemaRequest) -> SchemaDump needs { std.sys.Net, std.sys
     }
     let schemas: Vec<str> = []
     for row in schema_rows { schemas.push(text_at(row.view_of(), 0)) }
+    if schemas.len() == 0 {
+        conn.close()
+        return SchemaDump { database, tables: [] }
+    }
     let list_sql = "SELECT t.table_schema, t.table_name, obj_description((quote_ident(t.table_schema) || '.' || quote_ident(t.table_name))::regclass, 'pg_class') AS table_comment FROM information_schema.tables t WHERE t.table_schema = ANY(ARRAY["
     for i in 0..schemas.len() {
         if i > 0 { list_sql.push(",") }
@@ -399,7 +590,6 @@ pub fn run_schema(req: SchemaRequest) -> SchemaDump needs { std.sys.Net, std.sys
                 indexes.push(SchemaIndex { name: iname, columns: [col], unique: !bool_at(ir.view_of(), 2), primary: bool_at(ir.view_of(), 3) })
             }
         }
-        // sort indexes by name
         let indexes = sort_indexes(mut indexes)
         let fk_sql = "SELECT con.conname AS constraint_name, att.attname AS column_name, ref_cls.relname AS referenced_table, ref_att.attname AS referenced_column, u.ord AS ordinal_position FROM pg_constraint con JOIN pg_class cls ON cls.oid = con.conrelid JOIN pg_namespace nsp ON nsp.oid = cls.relnamespace JOIN pg_class ref_cls ON ref_cls.oid = con.confrelid CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS u(attnum, ref_attnum, ord) JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = u.attnum JOIN pg_attribute ref_att ON ref_att.attrelid = con.confrelid AND ref_att.attnum = u.ref_attnum WHERE con.contype = 'f' AND nsp.nspname = "
         fk_sql.push(sql_quote(schema))
@@ -461,7 +651,7 @@ priv fn sort_indexes(mut indexes: Vec<SchemaIndex>) -> Vec<SchemaIndex> {
     indexes.clone()
 }
 
-pub layer Database.Live: Database needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub layer Database.Live: Database needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
     fn query(req: DbRequest) -> QueryData fails { XError } {
         run_query(req)?
     }

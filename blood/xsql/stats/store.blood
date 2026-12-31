@@ -214,6 +214,40 @@ pub struct Agg {
     pub avg_ms: i64,
 }
 
+priv fn stats_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ca = std.text.byte(a, i)
+        let cb = std.text.byte(b, i)
+        if ca < cb { return true }
+        if ca > cb { return false }
+    }
+    a.len() < b.len()
+}
+
+priv fn agg_less(a: Agg, b: Agg) -> bool {
+    if a.cmd != b.cmd { return stats_less(a.cmd, b.cmd) }
+    if a.profile != b.profile { return stats_less(a.profile, b.profile) }
+    stats_less(attrs_key(a.attrs.view_of()), attrs_key(b.attrs.view_of()))
+}
+
+priv fn sort_aggs(mut items: Vec<Agg>) -> Vec<Agg> {
+    let n = items.len()
+    if n < 2 { return items.clone() }
+    for i in 1..n {
+        let j = i
+        while j > 0 {
+            if agg_less(items[j].clone(), items[j - 1].clone()) {
+                let tmp = items[j].clone()
+                items[j] = items[j - 1].clone()
+                items[j - 1] = tmp
+                j = j - 1
+            } else { break }
+        }
+    }
+    items.clone()
+}
+
 pub fn aggregate_stats(records: [StatsRecord], profile: str) -> Vec<Agg> {
     let out: Vec<Agg> = []
     for r in records {
@@ -242,7 +276,7 @@ pub fn aggregate_stats(records: [StatsRecord], profile: str) -> Vec<Agg> {
         let total = a.ok + a.fail
         if total > 0 { a.avg_ms = a.avg_ms / total }
     }
-    out
+    sort_aggs(mut out)
 }
 
 pub fn agg_json(items: [Agg]) -> Json {

@@ -212,3 +212,23 @@ test "config init followed by config set round-trips cleanly" {
         }
     }
 }
+
+test "apply_default_port normalizes postgres/postgresql/PG dialects" {
+    let p1 = Profile { db: "postgres", host: "127.0.0.1" }
+    assert apply_default_port(mut p1).port == 5432
+    let p2 = Profile { db: "PostgreSQL", host: "127.0.0.1" }
+    assert apply_default_port(mut p2).port == 5432
+    let p3 = Profile { db: "mariadb", host: "127.0.0.1" }
+    assert apply_default_port(mut p3).port == 3306
+}
+
+test "resolve_secret rejects empty keyring reference with CfgInvalid" {
+    match resolve_secret("keyring:", true) {
+        .Ok(_) => assert false,
+        .Err(xe) => assert xe.code is .CfgInvalid,
+    }
+    match resolve_secret("keyring:prod/pw", true) {
+        .Ok(_) => assert false,
+        .Err(xe) => assert xe.code is .SecretNotFound,
+    }
+}

@@ -349,8 +349,9 @@ pub fn load_config(config_path: str, work: str, home: str) -> LoadedConfig needs
 
 pub fn apply_default_port(mut p: Profile) -> Profile {
     if p.port == 0 {
-        if p.db == "mysql" { p.port = 3306 }
-        if p.db == "pg" { p.port = 5432 }
+        let dialect = normalize_dialect(p.db)
+        if dialect == "mysql" { p.port = 3306 }
+        if dialect == "pg" { p.port = 5432 }
     }
     p.clone()
 }

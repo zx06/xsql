@@ -287,7 +287,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Setup Blood
-        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.23
+        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
         with:
           working-directory: blood
 
